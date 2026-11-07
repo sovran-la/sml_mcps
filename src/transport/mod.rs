@@ -19,6 +19,9 @@ mod http1;
 pub(crate) mod daemon_state;
 
 #[cfg(unix)]
+mod daemonize;
+
+#[cfg(unix)]
 mod listener;
 
 #[cfg(unix)]
