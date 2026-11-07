@@ -124,7 +124,7 @@ impl Transport for HttpTransport {
 //
 
 use crate::IDENTITY_SEPARATOR;
-use crate::server::{LogLevel, Server, ServerConfig, TaskContext};
+use crate::server::{Blueprint, LogLevel, Server, ServerConfig, TaskContext};
 use crate::tasks::{TaskStore, random_hex_id};
 use crate::transport::OriginPolicy;
 use crate::transport::http1::{self, BodyError, Limits, MIN_TIMEOUT, Method, Request, Response};
@@ -135,7 +135,8 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "auth")]
 use crate::auth::{Claims, JwtValidator, ProtectedResourceMetadata, unauthorized_challenge};
 
-/// Setup function type for configuring tools on each request
+/// Setup function type: registers tools, resources and prompts, once, at serve
+/// time.
 type SetupFn<C> = Box<dyn Fn(&mut Server<C>) -> Result<()> + Send + Sync>;
 
 /// A ready-to-send HTTP response with an owned body.
@@ -204,8 +205,9 @@ fn empty_response(status: u16) -> HttpResponse {
 
 /// State that belongs to one client's session rather than to one request.
 ///
-/// A `Server` is built per request here, so anything the client established
-/// earlier - the log level it asked for, what it said it could do, the revision
+/// A `Server` is built per request here - from the [`Blueprint`] made once at
+/// serve time, so registrations carry over and nothing else does - so anything
+/// the client established earlier - the log level it asked for, what it said it could do, the revision
 /// it negotiated, the tasks it started - is gone by the time the next request
 /// arrives unless it is kept somewhere that outlives the request.
 ///
@@ -890,13 +892,46 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
 
     /// Configure tools via a setup closure
     ///
-    /// The closure is called for each request to set up a fresh server.
+    /// The closure is called **once**, when [`serve`](Self::serve) (or any of
+    /// its siblings) starts, on a server whose registrations - tools,
+    /// resources, resource templates, prompts, and
+    /// [`enable_tasks`](Server::enable_tasks) - every request then shares.
+    /// Each request still gets a fresh `Server` and its session's own state;
+    /// what it does not get is its own copy of every tool, rebuilt and with
+    /// every schema recompiled, which is what calling this per request cost.
+    ///
+    /// Two consequences of running once:
+    ///
+    /// - **An `Err` from the closure fails `serve` at startup**, before the
+    ///   socket is bound, instead of failing every request. A panic in it
+    ///   unwinds out of `serve` the same way.
+    /// - **Every request shares the same tool instances**, concurrently. A
+    ///   tool holding state of its own (behind its own lock) now keeps it
+    ///   across requests rather than starting fresh on each; state meant to be
+    ///   per request belongs in the context the factory builds.
+    /// - Only registrations carry over. Session state set here - a log level,
+    ///   client capabilities, `set_initialized` - belongs to a session, not to
+    ///   the server, and every request starts from the session's own.
     pub fn with_tools<F>(mut self, setup: F) -> Self
     where
         F: Fn(&mut Server<C>) -> Result<()> + Send + Sync + 'static,
     {
         self.setup = Some(Box::new(setup));
         self
+    }
+
+    /// Run the setup closure, once, and keep what it registered.
+    ///
+    /// Every request's server is built from this rather than by running the
+    /// closure again: [`Server::add_tool`] compiles each tool's input and
+    /// output schemas, `pattern` regexes included, and doing that per `POST`
+    /// made every request pay for every tool.
+    fn blueprint(&self) -> Result<Blueprint<C>> {
+        let mut server: Server<C> = Server::new(self.config.clone());
+        if let Some(setup) = &self.setup {
+            setup(&mut server)?;
+        }
+        Ok(server.into_blueprint())
     }
 
     /// Run the transport-level checks every request must pass, regardless of
@@ -1108,6 +1143,11 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
     where
         F: Fn() -> C + Send + Sync + 'static,
     {
+        // Before anything is announced or bound: a setup that cannot register
+        // its tools is a server that cannot serve, and saying so once, here,
+        // beats answering every request with the same error.
+        let blueprint = self.blueprint()?;
+
         eprintln!(
             "MCP HTTP server `{}` listening on {}{}",
             self.config.name, addr, self.endpoint
@@ -1125,7 +1165,13 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
                 } else {
                     // No authorization context, so requestors cannot be told
                     // apart: tasks stay reachable by id but are not listable.
-                    self.respond(request, TaskContext::Anonymous, None, &context_factory)
+                    self.respond(
+                        request,
+                        &blueprint,
+                        TaskContext::Anonymous,
+                        None,
+                        &context_factory,
+                    )
                 }
             })
         })
@@ -1195,6 +1241,8 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
             ));
         }
 
+        let blueprint = self.blueprint()?;
+
         eprintln!(
             "MCP HTTP server `{}` (authenticated) listening on {}{}",
             self.config.name, addr, self.endpoint
@@ -1205,7 +1253,7 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
             self.trace(|| format!("{} {}", request.method(), request.target()));
 
             self.contained(request, |request| {
-                self.authenticated_response(request, &validator, &context_factory)
+                self.authenticated_response(request, &blueprint, &validator, &context_factory)
             })
         })
     }
@@ -1218,6 +1266,7 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
     fn authenticated_response<F>(
         &self,
         request: &mut Request<'_>,
+        blueprint: &Blueprint<C>,
         validator: &JwtValidator,
         context_factory: &F,
     ) -> HttpResponse
@@ -1280,6 +1329,7 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
         let owner = owner_of(&claims);
         self.respond(
             request,
+            blueprint,
             TaskContext::Owner(owner.clone()),
             Some(&owner),
             || context_factory(&claims),
@@ -1309,6 +1359,7 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
     fn respond(
         &self,
         request: &mut Request<'_>,
+        blueprint: &Blueprint<C>,
         task_context: TaskContext,
         owner: Option<&str>,
         make_context: impl FnOnce() -> C,
@@ -1329,7 +1380,8 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
         };
         self.trace(|| format!("  Request: {}", body));
 
-        let response = self.finish(self.guarded(body, task_context, make_context, &session));
+        let response =
+            self.finish(self.guarded(body, blueprint, task_context, make_context, &session));
 
         // A session is only advertised once it holds something a later request
         // could want, so a client that only ever pings is never handed an id.
@@ -1370,7 +1422,7 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
     /// [`process_request`](Self::process_request) with the request's panics
     /// contained.
     ///
-    /// An unwinding tool, setup closure, or context factory used to take the
+    /// An unwinding tool or context factory used to take the
     /// accept loop with it: the client saw a dropped connection and the server
     /// stopped serving *everyone*. Thread-per-request narrows the blast radius
     /// to one worker, but a panic still has to come back as a JSON-RPC error
@@ -1378,13 +1430,14 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
     fn guarded(
         &self,
         body: String,
+        blueprint: &Blueprint<C>,
         task_context: TaskContext,
         make_context: impl FnOnce() -> C,
         session: &Mutex<Session>,
     ) -> Result<Processed> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut ctx = make_context();
-            self.process_request(body, &mut ctx, task_context, session)
+            self.process_request(body, blueprint, &mut ctx, task_context, session)
         }))
         .unwrap_or_else(|payload| {
             Err(McpError::Internal(format!(
@@ -1398,17 +1451,18 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
     fn process_request(
         &self,
         body: String,
+        blueprint: &Blueprint<C>,
         ctx: &mut C,
         task_context: TaskContext,
         session: &Mutex<Session>,
     ) -> Result<Processed> {
-        // Create fresh server
-        let mut server: Server<C> = Server::new(self.config.clone());
-
-        // Set up tools
-        if let Some(ref setup) = self.setup {
-            setup(&mut server)?;
-        }
+        // A fresh server with the registrations made once at serve time:
+        // shared handles, so no tool is rebuilt and no schema recompiled. The
+        // task store `apply` hands it is a new one, exactly as running
+        // `enable_tasks` again used to; `restore` swaps in the session's own
+        // store once the session has one.
+        let mut server: Server<C> = Server::new(blueprint.config().clone());
+        blueprint.apply(&mut server);
 
         server.set_task_context(task_context);
 
@@ -2360,17 +2414,24 @@ mod http_server_tests {
     #[test]
     fn test_a_panic_outside_dispatch_does_not_kill_the_accept_loop() {
         // The outer guard's job: anything that unwinds through
-        // `process_request` - a setup closure, a context factory, a `schema()`
-        // implementation - used to terminate the listener thread.
+        // `process_request` - a context factory, a `schema()` implementation -
+        // used to terminate the listener thread.
+        //
+        // This was a panicking *setup closure* until setup moved to serve time
+        // (M4). That now unwinds out of `serve` before anything is bound - see
+        // `test_a_panicking_setup_unwinds_out_of_serve` - so the per-request
+        // panic is the context factory's, which still runs on every request.
         let addr = format!("127.0.0.1:{}", next_port());
 
         let server_addr = addr.clone();
         thread::spawn(move || {
-            let counter = Arc::new(AtomicI64::new(0));
             let _ = HttpServer::new(ServerConfig::default())
-                .with_tools(|_: &mut Server<TestContext>| panic!("setup exploded"))
-                .serve(&server_addr, move || TestContext {
-                    counter: counter.clone(),
+                .with_tools(|s: &mut Server<TestContext>| {
+                    s.add_tool(EchoTool)?;
+                    Ok(())
+                })
+                .serve(&server_addr, || -> TestContext {
+                    panic!("context factory exploded")
                 });
         });
         thread::sleep(Duration::from_millis(100));
@@ -2381,7 +2442,224 @@ mod http_server_tests {
         assert_eq!(parsed["error"]["code"], -32603);
 
         let (status, _, _) = http_post(&addr, "/mcp", PING).unwrap();
-        assert_eq!(status, 500, "the accept loop died with the setup closure");
+        assert_eq!(status, 500, "the accept loop died with the context factory");
+    }
+
+    //
+    // Setup runs once (M4)
+    //
+
+    /// A tool whose argument carries a `pattern`, so a compiled regex is part
+    /// of what every request has to find already built.
+    struct WordTool;
+    impl Tool<TestContext> for WordTool {
+        fn name(&self) -> &str {
+            "word"
+        }
+        fn description(&self) -> &str {
+            "Accepts one lowercase word"
+        }
+        fn schema(&self) -> Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": { "word": { "type": "string", "pattern": "^[a-z]+$" } },
+                "required": ["word"]
+            })
+        }
+        fn execute(
+            &self,
+            args: Value,
+            _ctx: &mut TestContext,
+            _env: &ToolEnv,
+        ) -> Result<CallToolResult> {
+            let word = args.get("word").and_then(|w| w.as_str()).unwrap_or("");
+            Ok(CallToolResult::text(format!("word: {word}")))
+        }
+    }
+
+    /// A server whose setup counts how many times it has been run.
+    fn spawn_counting_server(runs: Arc<AtomicI64>) -> String {
+        let addr = format!("127.0.0.1:{}", next_port());
+
+        let server_addr = addr.clone();
+        thread::spawn(move || {
+            let _ = HttpServer::new(ServerConfig::default())
+                .with_tools(move |s: &mut Server<TestContext>| {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    s.add_tool(EchoTool)?;
+                    s.add_tool(WordTool)?;
+                    s.add_tool(SlowTaskTool)?;
+                    s.enable_tasks(Default::default(), || TestContext {
+                        counter: Arc::new(AtomicI64::new(0)),
+                    });
+                    Ok(())
+                })
+                .serve(&server_addr, || TestContext {
+                    counter: Arc::new(AtomicI64::new(0)),
+                });
+        });
+
+        thread::sleep(Duration::from_millis(100));
+        addr
+    }
+
+    fn call(id: u64, tool: &str, arguments: &str) -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#
+        )
+    }
+
+    #[test]
+    fn test_setup_runs_once_however_many_requests_arrive() {
+        // M4. `process_request` ran the setup closure on every request, so
+        // every `POST` rebuilt every tool and recompiled every schema - and
+        // every `pattern` regex in it - before it could answer a `ping`.
+        let runs = Arc::new(AtomicI64::new(0));
+        let addr = spawn_counting_server(Arc::clone(&runs));
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "setup runs at serve time");
+
+        let mut session = SessionClient::new(&addr);
+        session.post(
+            r#"{"jsonrpc":"2.0","id":1,"method":"logging/setLevel","params":{"level":"error"}}"#,
+        );
+        for id in 2..6 {
+            let (status, _, body) = session.post(&call(id, "echo", r#"{"message":"hi"}"#));
+            assert_eq!(status, 200, "{body}");
+            assert!(body.contains("Echo: hi"), "{body}");
+        }
+        for _ in 0..3 {
+            let (status, _, _) = http_post(&addr, "/mcp", PING).unwrap();
+            assert_eq!(status, 200);
+        }
+        let (_, _, body) = http_post(
+            &addr,
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#,
+        )
+        .unwrap();
+        assert!(body.contains(r#""name":"word""#), "{body}");
+
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "setup ran again for a request"
+        );
+    }
+
+    #[test]
+    fn test_input_schemas_are_still_enforced_on_every_request() {
+        // The compiled schemas are shared now rather than rebuilt, so this is
+        // what proves they were carried at all: an argument the schema refuses
+        // is refused on the first request *and* on later ones, and one it
+        // accepts still runs the tool.
+        let addr = spawn_counting_server(Arc::new(AtomicI64::new(0)));
+
+        for round in 0..3 {
+            let (_, _, body) =
+                http_post(&addr, "/mcp", &call(1, "word", r#"{"word":"Shouting"}"#)).unwrap();
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["result"]["isError"], true, "round {round}: {body}");
+            assert!(body.contains("Invalid arguments"), "round {round}: {body}");
+
+            let (_, _, body) =
+                http_post(&addr, "/mcp", &call(2, "echo", r#"{"message":5}"#)).unwrap();
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["result"]["isError"], true, "round {round}: {body}");
+
+            let (_, _, body) =
+                http_post(&addr, "/mcp", &call(3, "word", r#"{"word":"quiet"}"#)).unwrap();
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            assert_ne!(parsed["result"]["isError"], true, "round {round}: {body}");
+            assert_eq!(
+                parsed["result"]["content"][0]["text"], "word: quiet",
+                "round {round}: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_one_sessions_tasks_span_its_requests_and_no_one_elses() {
+        // The blueprint hands every request a fresh store, the way running
+        // `enable_tasks` again did; `Session::restore` is what swaps the
+        // session's own back in. Two tasks made on two requests and both found
+        // on a third is that swap happening every time - a request that kept
+        // its fresh store would lose the first task.
+        let addr = spawn_counting_server(Arc::new(AtomicI64::new(0)));
+        let mut client = SessionClient::new(&addr);
+        let task =
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow","task":{}}}"#;
+
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let (_, _, body) = client.post(task);
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            ids.push(
+                parsed["result"]["task"]["taskId"]
+                    .as_str()
+                    .expect("a task id")
+                    .to_string(),
+            );
+        }
+        assert_ne!(ids[0], ids[1]);
+
+        let get = |id: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{{"taskId":"{id}"}}}}"#
+            )
+        };
+        for id in &ids {
+            let (_, _, body) = client.post(&get(id));
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["result"]["taskId"], id.as_str(), "{body}");
+        }
+
+        let mut stranger = SessionClient::new(&addr);
+        let (_, _, body) = stranger.post(&get(&ids[0]));
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["error"]["code"], -32602, "{body}");
+    }
+
+    #[test]
+    fn test_a_failing_setup_refuses_to_serve() {
+        // Setup runs at serve time, so its `Err` is `serve`'s - returned before
+        // the socket is bound, rather than answered to every request forever.
+        let addr = format!("127.0.0.1:{}", next_port());
+        let error = HttpServer::new(ServerConfig::default())
+            .with_tools(|_: &mut Server<TestContext>| {
+                Err(McpError::Internal("no tools for you".into()))
+            })
+            .serve(&addr, || TestContext {
+                counter: Arc::new(AtomicI64::new(0)),
+            })
+            .unwrap_err();
+
+        assert!(error.to_string().contains("no tools for you"), "{error}");
+        assert!(
+            TcpStream::connect(&addr).is_err(),
+            "it bound the socket anyway"
+        );
+    }
+
+    #[test]
+    fn test_a_panicking_setup_unwinds_out_of_serve() {
+        // The caller's own closure, on the caller's own thread, before any
+        // server exists: there is nothing to protect by containing it, and a
+        // listener answering `500` to everything is worse than not starting.
+        let addr = format!("127.0.0.1:{}", next_port());
+        let server_addr = addr.clone();
+        let outcome = std::panic::catch_unwind(move || {
+            HttpServer::new(ServerConfig::default())
+                .with_tools(|_: &mut Server<TestContext>| panic!("setup exploded"))
+                .serve(&server_addr, || TestContext {
+                    counter: Arc::new(AtomicI64::new(0)),
+                })
+        });
+
+        assert!(outcome.is_err(), "the panic was swallowed");
+        assert!(
+            TcpStream::connect(&addr).is_err(),
+            "it bound the socket anyway"
+        );
     }
 
     //
@@ -4337,6 +4615,24 @@ mod http_server_tests {
             assert!(error.to_string().contains("aud"), "{error}");
 
             // Nothing is listening: it refused before binding.
+            assert!(TcpStream::connect(&addr).is_err());
+        }
+
+        #[test]
+        fn test_a_failing_setup_refuses_to_serve_with_auth() {
+            // `serve_with_auth` builds its blueprint at startup too, so a setup
+            // error is returned rather than answered to every request.
+            let addr = format!("127.0.0.1:{}", next_port());
+            let error = HttpServer::new(ServerConfig::default())
+                .with_tools(|_: &mut Server<AuthContext>| {
+                    Err(McpError::Internal("no tools for you".into()))
+                })
+                .serve_with_auth(&addr, bound_validator(), |claims| AuthContext {
+                    user_id: claims.user_id().to_string(),
+                })
+                .unwrap_err();
+
+            assert!(error.to_string().contains("no tools for you"), "{error}");
             assert!(TcpStream::connect(&addr).is_err());
         }
 

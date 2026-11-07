@@ -1503,7 +1503,7 @@ impl OutputCheck {
 /// Carries what a server was *configured* with, not what a session accumulates:
 /// the handshake state, negotiated version, client capabilities and current log
 /// level all belong to one connection and start fresh on the next.
-#[cfg(unix)]
+#[cfg(any(unix, feature = "http"))]
 pub(crate) struct Blueprint<C> {
     config: ServerConfig,
     tools: HashMap<String, ToolEntry<C>>,
@@ -1515,13 +1515,13 @@ pub(crate) struct Blueprint<C> {
 }
 
 /// A [`TaskRuntime`] minus its store, which is per-connection.
-#[cfg(unix)]
+#[cfg(any(unix, feature = "http"))]
 struct TaskBlueprint<C> {
     config: TaskConfig,
     context_factory: Arc<dyn Fn() -> C + Send + Sync>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, feature = "http"))]
 impl<C> Blueprint<C> {
     /// The configuration the server this came from was built with.
     pub(crate) fn config(&self) -> &ServerConfig {
@@ -1818,7 +1818,7 @@ impl<C: Send + Sync + 'static> Server<C> {
     /// What [`serve_daemon`](Server::serve_daemon) hands the daemon, so that
     /// every connection's fresh server gets the same tools, resources, prompts
     /// and task runtime this one was given.
-    #[cfg(unix)]
+    #[cfg(any(unix, feature = "http"))]
     pub(crate) fn into_blueprint(self) -> Blueprint<C> {
         Blueprint {
             config: self.config,
