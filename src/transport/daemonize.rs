@@ -21,7 +21,11 @@ use std::io::{self, Write};
 ///
 /// 0. On Linux, refuse a process that has more than one thread (see the
 ///    module docs) - while there is still a terminal to say so to.
-/// 1. `fork` - the original parent prints the child PID and `_exit`s.
+/// 1. `fork` - the original parent prints the child PID and `_exit`s. That
+///    child is the intermediate one, which exits at step 3, so the printed PID
+///    is **not the daemon's** and is gone by the time anyone reads it. The
+///    daemon's PID is in the PID file next to the socket (`server.sock` ->
+///    `server.pid`), written once it holds the socket.
 /// 2. `setsid` - the child becomes a session leader (no controlling tty).
 /// 3. `fork` again - the grandchild can never reacquire a terminal.
 ///
@@ -42,6 +46,7 @@ pub(crate) fn daemonize_fork() -> Result<()> {
             child => {
                 // Original parent: report the child PID and exit immediately
                 // without running destructors / flushing inherited buffers.
+                // The intermediate child's, not the daemon's - see above.
                 let mut out = io::stdout();
                 let _ = writeln!(out, "{}", child);
                 let _ = out.flush();

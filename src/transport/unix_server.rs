@@ -245,7 +245,9 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
     /// Double-forks, detaches via `setsid`, redirects stdio to `/dev/null`,
     /// writes a PID file next to the socket (`server.sock` -> `server.pid`),
     /// then binds the socket and enters the accept loop. The original process
-    /// prints the first child's PID and returns to the shell.
+    /// prints a PID and returns to the shell - the PID of the intermediate
+    /// child, which exits straight away, **not the daemon's**. The daemon's PID
+    /// is in the PID file, once it has bound the socket.
     ///
     /// # Forking
     ///
