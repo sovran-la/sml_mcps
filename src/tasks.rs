@@ -102,8 +102,15 @@ pub struct Task {
     pub created_at: String,
     /// ISO 8601 time of the last status change.
     pub last_updated_at: String,
-    /// Milliseconds from creation before the task may be deleted. `null` means
-    /// unlimited, so the field is always present.
+    /// How long, in milliseconds, the task is kept once it reaches a terminal
+    /// status - after that it may be deleted. A task that is still running is
+    /// never deleted, however long it runs. `null` means unlimited, so the
+    /// field is always present.
+    ///
+    /// The spec calls this "the duration in milliseconds to retain task
+    /// results". Counted from creation instead, it threw away a tool call that
+    /// merely ran longer than its TTL - result and all - while its worker was
+    /// still producing it.
     pub ttl: Option<u64>,
     /// Suggested milliseconds between `tasks/get` calls.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -123,7 +130,8 @@ pub struct CreateTaskResult {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskParams {
-    /// Requested lifetime in milliseconds. The receiver may override it.
+    /// Requested retention in milliseconds, counted from when the task
+    /// finishes (see [`Task::ttl`]). The receiver may override it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl: Option<u64>,
 }
@@ -167,9 +175,15 @@ pub struct TasksCapability {
 /// Tuning for the task subsystem.
 #[derive(Debug, Clone)]
 pub struct TaskConfig {
-    /// Lifetime applied when the requestor asks for none (default: 5 minutes).
+    /// Retention applied when the requestor asks for none (default: 5
+    /// minutes).
+    ///
+    /// Counted from the moment a task finishes or is cancelled, not from its
+    /// creation: this is how long a result waits to be collected. A running
+    /// task is never expired, so a tool call may take as long as it takes.
     pub default_ttl_ms: u64,
-    /// Ceiling on a requested lifetime (default: 1 hour).
+    /// Ceiling on a requested retention (default: 1 hour), counted the same
+    /// way as [`default_ttl_ms`](Self::default_ttl_ms).
     ///
     /// The spec lets receivers override a requested `ttl` and asks them to
     /// bound it, so unbounded client-chosen retention cannot exhaust memory.
@@ -188,8 +202,8 @@ pub struct TaskConfig {
     /// [`max_concurrent`](Self::max_concurrent) only counts tasks still
     /// running, so a client creating instantly-completing tasks is limited by
     /// nothing but its own request rate: each finished task holds its full
-    /// `CallToolResult` for up to its TTL. Terminal records are evicted oldest
-    /// first to make room; a store full of *running* tasks refuses instead,
+    /// `CallToolResult` for up to its TTL. Terminal records are evicted to make
+    /// room, longest-finished first; a store full of *running* tasks refuses instead,
     /// since discarding those would lose work in progress.
     pub max_records: usize,
 }
@@ -227,8 +241,12 @@ pub type Requestor<'a> = Option<&'a str>;
 struct TaskRecord {
     task: Task,
     outcome: Option<TaskOutcome>,
-    /// Set when creation happened, for TTL expiry.
-    created: SystemTime,
+    /// When the task reached a terminal status, or `None` while it runs.
+    ///
+    /// The retention clock: [`TaskRecord::expired`] measures the TTL from
+    /// here. Set by [`TaskRecord::terminate`] and nothing else, so it is
+    /// `Some` exactly when the status is terminal.
+    finished_at: Option<SystemTime>,
     /// Cooperative cancellation flag, observed by the running tool.
     cancelled: Arc<AtomicBool>,
     /// The authorization context this task belongs to.
@@ -251,13 +269,34 @@ impl TaskRecord {
 }
 
 impl TaskRecord {
+    /// Has this task been kept for its whole TTL since it finished?
+    ///
+    /// Never, while it runs: removing a running task loses work in progress -
+    /// the result its worker is producing, and the record `tasks/get` and
+    /// `tasks/result` are answering from. [`TaskStore::make_room`] refuses to
+    /// do that for the same reason.
     fn expired(&self, now: SystemTime) -> bool {
+        let Some(finished_at) = self.finished_at else {
+            return false; // still running
+        };
         let Some(ttl) = self.task.ttl else {
             return false; // null ttl means unlimited
         };
-        now.duration_since(self.created)
+        now.duration_since(finished_at)
             .map(|elapsed| elapsed >= Duration::from_millis(ttl))
             .unwrap_or(false)
+    }
+
+    /// Move to a terminal status, starting the retention clock.
+    ///
+    /// The one place a record becomes terminal, so `finished_at` cannot be
+    /// forgotten by whichever path ends a task next.
+    fn terminate(&mut self, status: TaskStatus, outcome: TaskOutcome, now: SystemTime) {
+        debug_assert!(status.is_terminal(), "terminate() with {status:?}");
+        self.task.status = status;
+        self.task.last_updated_at = iso8601(now);
+        self.finished_at = Some(now);
+        self.outcome = Some(outcome);
     }
 }
 
@@ -295,10 +334,11 @@ impl TaskStore {
             .map_err(|_| McpError::Internal("Task store lock poisoned".into()))
     }
 
-    /// Drop tasks whose TTL has elapsed.
+    /// Drop finished tasks whose TTL has elapsed since they finished.
     ///
     /// Called at the start of every operation, which keeps cleanup free of a
-    /// reaper thread while still bounding retention.
+    /// reaper thread while still bounding retention. Running tasks are never
+    /// dropped; see [`TaskRecord::expired`].
     fn sweep(tasks: &mut HashMap<String, TaskRecord>, now: SystemTime) {
         tasks.retain(|_, record| !record.expired(now));
     }
@@ -308,15 +348,21 @@ impl TaskStore {
     /// A record that has reached a terminal status is still holding its whole
     /// result until its TTL elapses, and nothing but the client's request rate
     /// bounds how many of those pile up - `max_concurrent` counts only the ones
-    /// still running. Oldest goes first, so what a client is likeliest to still
-    /// want to collect is what survives.
+    /// still running.
+    ///
+    /// The record that has waited longest *since finishing* goes first: it is
+    /// the one nearest its own expiry, and the one the client has had the most
+    /// time to collect. Ordering by creation instead would evict a long-running
+    /// task the moment it finished, before anyone could ask for its result.
     fn make_room(tasks: &mut HashMap<String, TaskRecord>, max_records: usize) -> Result<()> {
         while tasks.len() >= max_records.max(1) {
+            // Only finished records have a `finished_at`, so only they are
+            // candidates.
             let oldest = tasks
                 .iter()
-                .filter(|(_, record)| record.task.status.is_terminal())
-                .min_by_key(|(id, record)| (record.created, (*id).clone()))
-                .map(|(id, _)| id.clone());
+                .filter_map(|(id, record)| record.finished_at.map(|at| (at, id)))
+                .min()
+                .map(|(_, id)| id.clone());
 
             match oldest {
                 Some(id) => {
@@ -408,7 +454,7 @@ impl TaskStore {
             TaskRecord {
                 task: task.clone(),
                 outcome: None,
-                created: now,
+                finished_at: None,
                 cancelled: cancelled.clone(),
                 owner,
             },
@@ -456,22 +502,30 @@ impl TaskStore {
     /// Record a task's outcome and move it to a terminal status.
     ///
     /// Ignored if the task is already terminal - a cancelled task stays
-    /// cancelled "even if execution continues to completion or fails."
+    /// cancelled "even if execution continues to completion or fails." The
+    /// task's TTL starts counting from here.
     pub fn finish(&self, task_id: &str, status: TaskStatus, outcome: TaskOutcome) -> Result<()> {
+        if !status.is_terminal() {
+            return Err(McpError::Internal(format!(
+                "use set_status() to move task {task_id} to a non-terminal status"
+            )));
+        }
+
         let mut tasks = self.lock()?;
+        // A running task is never swept or evicted, so a missing record was
+        // cancelled first and has since outlived its TTL - or the id is wrong.
+        // Either way there is nothing left to finish.
         let Some(record) = tasks.get_mut(task_id) else {
-            return Ok(()); // expired and swept while running
+            return Ok(());
         };
         if record.task.status.is_terminal() {
             return Ok(());
         }
 
-        record.task.status = status;
-        record.task.last_updated_at = iso8601(SystemTime::now());
         if let TaskOutcome::Error(error) = &outcome {
             record.task.status_message = Some(error.message.clone());
         }
-        record.outcome = Some(outcome);
+        record.terminate(status, outcome, SystemTime::now());
 
         drop(tasks);
         self.changed.notify_all();
@@ -497,8 +551,9 @@ impl TaskStore {
         }
 
         let mut tasks = self.lock()?;
+        // Missing only once cancelled and expired; see `finish`.
         let Some(record) = tasks.get_mut(task_id) else {
-            return Ok(false); // expired and swept while running
+            return Ok(false);
         };
         if !record.task.status.can_transition_to(status) {
             return Ok(false);
@@ -551,14 +606,14 @@ impl TaskStore {
 
         // Signal the worker, then move to cancelled *before* responding, as
         // the spec requires.
+        // The TTL starts counting now, as it does for `finish`.
         record.cancelled.store(true, Ordering::SeqCst);
-        record.task.status = TaskStatus::Cancelled;
         record.task.status_message = Some("The task was cancelled by request.".into());
-        record.task.last_updated_at = iso8601(SystemTime::now());
-        record.outcome = Some(TaskOutcome::Error(JsonRpcError::new(
-            -32603,
-            "Task was cancelled",
-        )));
+        record.terminate(
+            TaskStatus::Cancelled,
+            TaskOutcome::Error(JsonRpcError::new(-32603, "Task was cancelled")),
+            SystemTime::now(),
+        );
 
         let task = record.task.clone();
         drop(tasks);
@@ -605,21 +660,25 @@ impl TaskStore {
     /// is used only where the transport cannot be pumped; see
     /// [`try_result`](Self::try_result).
     ///
-    /// Two things bound the wait. The task's TTL, because nothing signals an
-    /// expiry - it is noticed by sweeping - so waiting on the condvar alone
-    /// would sleep past the deadline of a task that stopped making progress and
-    /// never wake. And `patience`, because the TTL is client-chosen and up to
-    /// an hour: on HTTP this call holds a connection and a worker thread the
-    /// whole time, so an unbounded wait is a denial of service one well-formed
-    /// request long. Running out of patience is [`McpError::Timeout`], which a
-    /// client can tell from a real failure and retry after polling.
+    /// The task's TTL does not bound the wait: a running task never expires,
+    /// so with `patience` of `None` this waits for as long as the task runs.
+    /// `patience` is the bound. On HTTP this call holds a connection and a
+    /// worker thread the whole time, so an unbounded wait is a denial of
+    /// service one well-formed request long - `Server` passes
+    /// `ServerConfig::task_result_timeout` there. Running out of patience is
+    /// [`McpError::Timeout`], which a client can tell from a real failure and
+    /// retry after polling.
     pub fn await_result(
         &self,
         task_id: &str,
         requestor: Requestor<'_>,
         patience: Option<Duration>,
     ) -> Result<TaskOutcome> {
-        /// How often to look up from the condvar and re-sweep.
+        /// Longest single sleep on the condvar.
+        ///
+        /// Every transition notifies, so this is not how a finish is noticed.
+        /// It keeps a transition that someday forgets to notify a matter of
+        /// latency rather than a thread parked forever.
         const SWEEP_INTERVAL: Duration = Duration::from_millis(100);
 
         let deadline = patience.map(|p| Instant::now() + p);
@@ -1236,8 +1295,9 @@ mod tests {
     }
 
     #[test]
-    fn finish_on_a_swept_task_is_not_an_error() {
-        // The worker may outlive its task's TTL; that must not panic or fail.
+    fn finish_on_an_unknown_task_is_not_an_error() {
+        // A cancelled task's worker may outlive its record; that must not
+        // panic or fail.
         let store = store();
         assert!(
             store
@@ -1338,14 +1398,103 @@ mod tests {
     // TTL expiry
     //
 
+    fn completed(store: &TaskStore, task_id: &str, value: Value) {
+        store
+            .finish(task_id, TaskStatus::Completed, TaskOutcome::Value(value))
+            .unwrap();
+    }
+
     #[test]
-    fn expired_tasks_are_swept() {
+    fn a_running_task_outlives_its_ttl_and_keeps_its_result() {
+        // The TTL is how long a *result* is kept. Measured from creation, it
+        // swept a tool call that ran longer than its TTL out from under its
+        // own worker: `tasks/get` said "not found", and `finish` had nowhere
+        // to put the result.
         let store = TaskStore::new(TaskConfig {
-            default_ttl_ms: 0, // expires immediately
+            default_ttl_ms: 1,
             ..Default::default()
         });
         let (task, _) = store.create(None, None).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
 
+        assert_eq!(
+            store.get(&task.task_id, None).unwrap().status,
+            TaskStatus::Working,
+            "a running task must not expire"
+        );
+        assert_eq!(store.list(None).unwrap().len(), 1);
+        assert_eq!(store.running().unwrap(), 1);
+        assert!(!store.is_empty().unwrap());
+
+        completed(&store, &task.task_id, serde_json::json!({ "slow": true }));
+        let Some(TaskOutcome::Value(value)) = store.try_result(&task.task_id, None).unwrap() else {
+            panic!("the result of a task that outran its TTL must be collectable");
+        };
+        assert_eq!(value["slow"], true);
+    }
+
+    #[test]
+    fn a_finished_task_is_kept_for_its_ttl_measured_from_finishing() {
+        // Created long before its TTL, finished, then kept for the TTL from
+        // that point - not dropped the instant it finished.
+        const TTL: Duration = Duration::from_millis(300);
+        let store = TaskStore::new(TaskConfig {
+            default_ttl_ms: TTL.as_millis() as u64,
+            ..Default::default()
+        });
+        let (task, _) = store.create(None, None).unwrap();
+        std::thread::sleep(TTL * 2);
+
+        let finished = Instant::now();
+        completed(&store, &task.task_id, serde_json::json!({ "n": 1 }));
+        let present = store.get(&task.task_id, None);
+        let checked = finished.elapsed();
+        assert!(checked < TTL, "the machine stalled {checked:?}; no verdict");
+        assert_eq!(
+            present.unwrap().status,
+            TaskStatus::Completed,
+            "the retention clock starts at finish, not at create"
+        );
+        assert!(store.try_result(&task.task_id, None).unwrap().is_some());
+
+        std::thread::sleep(TTL + Duration::from_millis(100));
+        assert!(
+            store.get(&task.task_id, None).is_err(),
+            "kept past its TTL after finishing"
+        );
+    }
+
+    #[test]
+    fn cancelling_starts_the_retention_clock() {
+        const TTL: Duration = Duration::from_millis(300);
+        let store = TaskStore::new(TaskConfig {
+            default_ttl_ms: TTL.as_millis() as u64,
+            ..Default::default()
+        });
+        let (task, _) = store.create(None, None).unwrap();
+        std::thread::sleep(TTL * 2);
+
+        let cancelled = Instant::now();
+        store.cancel(&task.task_id, None).unwrap();
+        let present = store.get(&task.task_id, None);
+        let checked = cancelled.elapsed();
+        assert!(checked < TTL, "the machine stalled {checked:?}; no verdict");
+        assert_eq!(present.unwrap().status, TaskStatus::Cancelled);
+
+        std::thread::sleep(TTL + Duration::from_millis(100));
+        assert!(store.get(&task.task_id, None).is_err());
+    }
+
+    #[test]
+    fn a_zero_ttl_task_is_swept_by_the_first_operation_after_it_finishes() {
+        let store = TaskStore::new(TaskConfig {
+            default_ttl_ms: 0,
+            ..Default::default()
+        });
+        let (task, _) = store.create(None, None).unwrap();
+        assert!(store.get(&task.task_id, None).is_ok(), "running: kept");
+
+        completed(&store, &task.task_id, serde_json::json!({}));
         // A zero TTL means already elapsed, so the next operation purges it.
         let err = store.get(&task.task_id, None).unwrap_err();
         assert!(err.to_string().contains("not found"));
@@ -1360,42 +1509,232 @@ mod tests {
     }
 
     #[test]
-    fn await_result_gives_up_when_the_task_ttl_elapses() {
-        // Nothing signals an expiry, so a plain `Condvar::wait` sleeps straight
-        // past it. A worker that dies without finishing its task would hold
-        // this - and, on a transport that cannot be pumped, the whole server -
-        // forever.
+    fn await_result_waits_out_a_task_running_past_its_ttl() {
+        // The TTL used to end this wait with "not found" - by throwing the
+        // task away. What bounds it now is `patience` (see
+        // `awaiting_a_result_gives_up_when_it_runs_out_of_patience`).
         let store = Arc::new(TaskStore::new(TaskConfig {
-            default_ttl_ms: 150,
+            default_ttl_ms: 1,
             ..Default::default()
         }));
         let (task, _cancelled) = store.create(None, None).unwrap();
 
         let (done, waited) = std::sync::mpsc::channel();
         let waiting = store.clone();
+        let id = task.task_id.clone();
         std::thread::spawn(move || {
-            let _ = done.send(waiting.await_result(&task.task_id, None, None));
+            let _ = done.send(waiting.await_result(&id, None, None));
         });
+
+        std::thread::sleep(Duration::from_millis(250));
+        completed(&store, &task.task_id, serde_json::json!({ "late": true }));
 
         let outcome = waited
             .recv_timeout(Duration::from_secs(5))
-            .expect("await_result must not outlive the task's TTL");
-        assert!(
-            outcome.unwrap_err().to_string().contains("not found"),
-            "an expired task is reported as missing"
-        );
+            .expect("await_result must wake when the task finishes");
+        let TaskOutcome::Value(value) = outcome.unwrap() else {
+            panic!("expected a value");
+        };
+        assert_eq!(value["late"], true);
     }
 
     #[test]
-    fn expiry_frees_concurrency_slots() {
+    fn a_running_task_keeps_its_concurrency_slot_past_its_ttl() {
         let store = TaskStore::new(TaskConfig {
             default_ttl_ms: 0,
             max_concurrent: 1,
             ..Default::default()
         });
-        store.create(None, None).unwrap();
-        // The first task expired, so a slot is available again.
+        let (first, _) = store.create(None, None).unwrap();
+        // Still running, so still counted, however old.
+        assert!(store.create(None, None).is_err());
+
+        // Cancelling ends it, and a zero TTL then lets the sweep take it.
+        store.cancel(&first.task_id, None).unwrap();
         assert!(store.create(None, None).is_ok());
+    }
+
+    #[test]
+    fn a_worker_finishing_after_its_cancelled_task_expired_is_harmless() {
+        // The one way a worker can find its record gone: cancelled, and then
+        // kept no longer than its TTL. It must neither fail nor resurrect it.
+        let store = TaskStore::new(TaskConfig {
+            default_ttl_ms: 0,
+            ..Default::default()
+        });
+        let (task, _) = store.create(None, None).unwrap();
+        store.cancel(&task.task_id, None).unwrap();
+        assert!(store.get(&task.task_id, None).is_err(), "swept");
+
+        assert!(
+            !store
+                .set_status(&task.task_id, TaskStatus::InputRequired)
+                .unwrap()
+        );
+        store
+            .set_status_message(&task.task_id, "still going")
+            .unwrap();
+        completed(&store, &task.task_id, serde_json::json!({}));
+        assert!(store.get(&task.task_id, None).is_err(), "not resurrected");
+        assert!(store.is_empty().unwrap());
+    }
+
+    /// When `task_id` finished, read straight from its record.
+    fn finished_at(store: &TaskStore, task_id: &str) -> Option<SystemTime> {
+        store.lock().unwrap()[task_id].finished_at
+    }
+
+    /// Sweep as if the clock read `now`, and say whether `task_id` survived.
+    fn survives_sweep_at(store: &TaskStore, task_id: &str, now: SystemTime) -> bool {
+        let mut tasks = store.lock().unwrap();
+        TaskStore::sweep(&mut tasks, now);
+        tasks.contains_key(task_id)
+    }
+
+    #[test]
+    fn the_retention_clock_starts_exactly_at_the_terminal_transition() {
+        let store = TaskStore::new(TaskConfig {
+            default_ttl_ms: 60_000,
+            ..Default::default()
+        });
+        let (task, _) = store.create(None, None).unwrap();
+        let id = task.task_id.as_str();
+        assert_eq!(finished_at(&store, id), None, "running: no clock");
+
+        // Running, a year on: still here.
+        let year = Duration::from_secs(365 * 24 * 3600);
+        assert!(survives_sweep_at(&store, id, SystemTime::now() + year));
+
+        completed(&store, id, serde_json::json!({}));
+        let at = finished_at(&store, id).expect("finishing starts the clock");
+        let ttl = Duration::from_millis(60_000);
+        assert!(survives_sweep_at(&store, id, at));
+        assert!(survives_sweep_at(
+            &store,
+            id,
+            at + ttl - Duration::from_millis(1)
+        ));
+        assert!(!survives_sweep_at(&store, id, at + ttl), "TTL is inclusive");
+    }
+
+    #[test]
+    fn a_clock_that_moved_backwards_does_not_expire_a_finished_task() {
+        let store = store();
+        let (task, _) = store.create(None, None).unwrap();
+        completed(&store, &task.task_id, serde_json::json!({}));
+        let at = finished_at(&store, &task.task_id).unwrap();
+
+        assert!(survives_sweep_at(
+            &store,
+            &task.task_id,
+            at - Duration::from_secs(3600)
+        ));
+    }
+
+    #[test]
+    fn a_null_ttl_task_is_never_expired_even_once_finished() {
+        let store = TaskStore::new(TaskConfig {
+            default_ttl_ms: 0,
+            ..Default::default()
+        });
+        let (task, _) = store.create(None, None).unwrap();
+        // `create` always assigns a TTL; `null` is the wire's "unlimited", and
+        // the record honors it if it is ever there.
+        store
+            .lock()
+            .unwrap()
+            .get_mut(&task.task_id)
+            .unwrap()
+            .task
+            .ttl = None;
+        completed(&store, &task.task_id, serde_json::json!({}));
+
+        let far = SystemTime::now() + Duration::from_secs(100 * 365 * 24 * 3600);
+        assert!(survives_sweep_at(&store, &task.task_id, far));
+        assert!(store.get(&task.task_id, None).is_ok());
+    }
+
+    #[test]
+    fn eviction_takes_the_longest_finished_not_the_oldest_created() {
+        // `old` was created first but ran long; `quick` finished long ago.
+        // Evicting by creation would throw away `old`'s result the moment it
+        // arrived, before its client had a chance to collect it.
+        let store = TaskStore::new(TaskConfig {
+            max_records: 2,
+            ..Default::default()
+        });
+        let (old, _) = store.create(None, None).unwrap();
+        let (quick, _) = store.create(None, None).unwrap();
+        completed(&store, &quick.task_id, serde_json::json!({}));
+        completed(&store, &old.task_id, serde_json::json!({}));
+        {
+            // Pin the clocks so the order does not hang on clock resolution.
+            let now = SystemTime::now();
+            let mut tasks = store.lock().unwrap();
+            tasks.get_mut(&quick.task_id).unwrap().finished_at =
+                Some(now - Duration::from_secs(60));
+            tasks.get_mut(&old.task_id).unwrap().finished_at = Some(now);
+        }
+
+        store.create(None, None).unwrap();
+        assert!(store.get(&old.task_id, None).is_ok(), "just finished: kept");
+        assert!(store.get(&quick.task_id, None).is_err(), "evicted");
+    }
+
+    #[test]
+    fn eviction_never_takes_a_running_task_however_old() {
+        let store = TaskStore::new(TaskConfig {
+            max_records: 2,
+            ..Default::default()
+        });
+        let (running, _) = store.create(None, None).unwrap();
+        let (done, _) = store.create(None, None).unwrap();
+        completed(&store, &done.task_id, serde_json::json!({}));
+
+        store.create(None, None).unwrap();
+        assert_eq!(
+            store.get(&running.task_id, None).unwrap().status,
+            TaskStatus::Working
+        );
+        assert!(store.get(&done.task_id, None).is_err());
+    }
+
+    #[test]
+    fn finish_refuses_a_non_terminal_status() {
+        // A "finished" task still marked running would carry a retention
+        // clock: expirable and evictable while its worker was still going.
+        let store = store();
+        let (task, _) = store.create(None, None).unwrap();
+
+        for status in [TaskStatus::Working, TaskStatus::InputRequired] {
+            assert!(
+                store
+                    .finish(
+                        &task.task_id,
+                        status,
+                        TaskOutcome::Value(serde_json::json!({}))
+                    )
+                    .is_err()
+            );
+        }
+        assert_eq!(finished_at(&store, &task.task_id), None);
+        assert_eq!(
+            store.get(&task.task_id, None).unwrap().status,
+            TaskStatus::Working
+        );
+        assert!(store.try_result(&task.task_id, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_second_terminal_transition_does_not_restart_the_clock() {
+        let store = store();
+        let (task, _) = store.create(None, None).unwrap();
+        store.cancel(&task.task_id, None).unwrap();
+        let at = finished_at(&store, &task.task_id).unwrap();
+
+        std::thread::sleep(Duration::from_millis(5));
+        completed(&store, &task.task_id, serde_json::json!({}));
+        assert_eq!(finished_at(&store, &task.task_id), Some(at));
     }
 
     //

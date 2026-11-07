@@ -1062,13 +1062,14 @@ pub struct ServerConfig {
     /// driven without a handshake (a test harness, a shim) should keep working.
     pub require_initialization: bool,
     /// Longest a `tasks/result` may block on a transport that cannot be pumped
-    /// (default: 30 seconds). `None` waits for the task's full TTL.
+    /// (default: 30 seconds). `None` waits for as long as the task runs.
     ///
     /// tasks §Result Retrieval makes blocking a MUST, and where the transport
     /// has a back-channel this server blocks *while reading*, so the wait costs
     /// nothing. HTTP has no back-channel: the call holds a connection and a
-    /// worker thread and can do nothing useful with them, and the natural bound
-    /// is the task's TTL - client-chosen, an hour by default. Capping it turns
+    /// worker thread and can do nothing useful with them, and nothing else
+    /// bounds the wait: a running task never expires, so a slow or stuck tool
+    /// holds the call for as long as it runs. Capping it turns
     /// a hostage situation into "poll and ask again", which is what the spec's
     /// `input_required` flow tells requestors to do regardless.
     ///
@@ -2152,8 +2153,9 @@ impl<C: Send + Sync + 'static> Server<C> {
     /// so this falls back to blocking on the store alone - *bounded*, and this
     /// is the important part. That transport is HTTP, where the blocked call
     /// holds a connection and a worker thread, and the wait it would otherwise
-    /// inherit is the task's TTL: client-chosen, up to an hour by default. One
-    /// well-formed, fully authorized `tasks/result` would then be a denial of
+    /// inherit is the task's whole run - a running task never expires, so that
+    /// is unbounded. One well-formed, fully authorized `tasks/result` would
+    /// then be a denial of
     /// service against every other client. So it waits
     /// [`ServerConfig::task_result_timeout`] at most and returns `-32603`
     /// (`data.reason = "timeout"`) if the task is still running - a client that
@@ -2187,11 +2189,12 @@ impl<C: Send + Sync + 'static> Server<C> {
             match message {
                 // Nothing arrived in this slice; look at the task again.
                 Err(McpError::Timeout(_)) => continue,
-                // The client hung up. There is nobody left to give the answer
-                // to, so waiting out the task's TTL would pin this thread - and
-                // on a `UnixServer`, this connection's whole `Server` - for up
-                // to an hour on behalf of nobody. The worker finishes on its
-                // own; its result stays in the store for whoever asks next.
+                // The client hung up. This is the only thing that ends a
+                // pumped wait early - a running task never expires - so
+                // carrying on would pin this thread, and on a `UnixServer` this
+                // connection's whole `Server`, for the rest of the task's run on
+                // behalf of nobody. The worker finishes on its own; its result
+                // stays in the store, for its TTL, for whoever asks next.
                 Err(McpError::TransportClosed) => return Err(McpError::TransportClosed),
                 // Unreadable input is the client's problem, not a reason to
                 // abandon the task. Answer it and keep pumping.
@@ -2402,8 +2405,8 @@ impl<C: Send + Sync + 'static> Server<C> {
                 };
 
                 // A panic here used to unwind the thread with `finish` never
-                // reached: the task sat in `working` until its TTL, `tasks/get`
-                // reported `working` forever, and `tasks/result` - which runs
+                // reached: the task sat in `working`, `tasks/get` reported
+                // `working` forever, and `tasks/result` - which runs
                 // on the server loop thread - blocked indefinitely, taking
                 // every other request down with it. A panic is a failed task,
                 // not a wedged server.
@@ -2474,12 +2477,16 @@ impl<C: Send + Sync + 'static> Server<C> {
                     ),
                 };
 
-                // Ignored if the task was cancelled or swept meanwhile, which
-                // is exactly the required behavior.
+                // Ignored if the task was cancelled meanwhile - and, with it,
+                // possibly expired, the only way a task's record goes away -
+                // which is exactly the required behavior. Never because it ran
+                // long: a running task does not expire.
                 let _ = store.finish(&task_id, status, outcome);
 
                 // Optional per the spec, but it lets a client stop polling
-                // early when it is listening.
+                // early when it is listening. The record can already be gone
+                // here: a TTL of zero expires on the next operation, which is
+                // this `get`, and a full store may evict it for a newer task.
                 if let Ok(task) = store.get(&task_id, owner.as_deref()) {
                     if let Some(transport) = &transport {
                         if let Ok(params) = serde_json::to_value(&task) {
