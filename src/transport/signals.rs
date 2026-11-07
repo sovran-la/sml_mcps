@@ -117,7 +117,9 @@ fn wait_for_signal(read_fd: i32) -> bool {
 ///
 /// `on_signal` runs on the watcher thread, once, with no signal-safety
 /// constraints on it - the handler itself has already done the only
-/// async-signal-safe thing that happens here.
+/// async-signal-safe thing that happens here. Before it runs, SIGTERM and
+/// SIGINT go back to `SIG_DFL`, so a second signal ends a process whose
+/// shutdown is stuck.
 ///
 /// On drop the returned guard tells the watcher to stop, joins it, puts the
 /// previous handlers back, and closes the pipe.
@@ -152,6 +154,12 @@ where
         .name("signal-watcher".into())
         .spawn(move || {
             if wait_for_signal(sig_read) {
+                // From here on nothing reads the pipe, so a second signal
+                // would be swallowed - and a daemon stuck on its way out
+                // (a listener whose `wake` never returns) could then only be
+                // `kill -9`ed. Back to the default, which terminates, before
+                // the callback that might be the thing that is stuck.
+                restore_default_dispositions();
                 on_signal();
             }
         });
@@ -184,6 +192,22 @@ where
         prev_int,
         watcher: Some(watcher),
     })
+}
+
+/// `SIG_DFL` for both SIGTERM and SIGINT, so the next of either terminates.
+///
+/// Both, not just the one that arrived: the watcher is one-shot, so after it
+/// has taken either one, neither is being listened for. A SIGINT after a
+/// SIGTERM would otherwise land in a pipe nobody reads.
+///
+/// Called from the watcher thread, never the handler. [`SignalGuard::drop`]
+/// joins the watcher before it restores the previous handlers, so this can
+/// never run after - and undo - that restoration.
+fn restore_default_dispositions() {
+    unsafe {
+        libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        libc::signal(libc::SIGINT, libc::SIG_DFL);
+    }
 }
 
 /// Put the previous signal handlers back, unpublish the pipe, and close the

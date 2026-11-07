@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+mod dispositions;
+
 #[test]
 fn test_restoring_the_handlers_closes_the_pipe_it_published() {
     alone(
@@ -237,11 +239,19 @@ fn is_closed(fd: i32) -> bool {
 
 #[test]
 fn test_a_byte_on_the_pipe_runs_the_callback() {
-    // The watcher's whole job, exercised without raising a real signal:
-    // this suite is threaded and process-wide signal state is not a thing
-    // one test gets to borrow. What the handler does is write that byte,
-    // and it is tested end to end against a live daemon in
-    // `tests/daemon_lifecycle.rs`.
+    // Alone, because the watcher puts SIGTERM and SIGINT back to their
+    // defaults when a signal arrives, and that is process-wide.
+    alone(
+        module_path!(),
+        "test_a_byte_on_the_pipe_runs_the_callback",
+        a_byte_on_the_pipe_runs_the_callback,
+    );
+}
+
+fn a_byte_on_the_pipe_runs_the_callback() {
+    // The watcher's whole job, exercised without raising a real signal. What
+    // the handler does is write that byte; `dispositions` raises real ones,
+    // and `tests/daemon_lifecycle.rs` sends them to a live daemon.
     let fired = Arc::new(AtomicBool::new(false));
     let flag = fired.clone();
 
@@ -251,13 +261,24 @@ fn test_a_byte_on_the_pipe_runs_the_callback() {
         unsafe { libc::write(guard.write_fd, b"x" as *const u8 as *const libc::c_void, 1) };
     assert_eq!(written, 1);
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !fired.load(Ordering::SeqCst) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert!(fired.load(Ordering::SeqCst), "the watcher never ran it");
+    assert!(
+        wait_until(|| fired.load(Ordering::SeqCst)),
+        "the watcher never ran it"
+    );
 
     drop(guard);
+}
+
+/// Poll `done` for up to five seconds.
+fn wait_until(done: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    true
 }
 
 #[test]
