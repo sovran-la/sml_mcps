@@ -145,11 +145,25 @@ type HttpResponse = Response;
 /// The header carrying the session id, per transports §Session Management.
 const SESSION_HEADER: &str = "Mcp-Session-Id";
 
-/// How many sessions to remember.
+/// How many sessions to remember, across every identity.
 ///
 /// Anyone who can reach the endpoint can start one, so this is bounded like
-/// everything else a peer controls; the least recently used goes first.
+/// everything else a peer controls. Over it, the least recently used session
+/// with no running tasks goes first; one with running tasks goes only when
+/// every session has some - see [`Sessions::evict_over`].
 const MAX_SESSIONS: usize = 256;
+
+/// How many sessions one authenticated identity may hold.
+///
+/// [`MAX_SESSIONS`] is one table shared by every tenant, so without this an
+/// identity sending `initialize` in a loop pushes every other tenant's sessions
+/// out - and their tasks with them. Past this many, the identity's *own* least
+/// recently used session goes, by the same rule as the global ceiling. Eight
+/// identities at the cap fill the table, so no single one can.
+///
+/// Under plain `serve` there is no identity to count by: those sessions meet
+/// [`MAX_SESSIONS`] alone, which is all an unauthenticated listener can do.
+const MAX_SESSIONS_PER_OWNER: usize = 32;
 
 /// How long a session survives without being used.
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -319,6 +333,32 @@ fn declares_something(capabilities: &ClientCapabilities) -> bool {
 struct SessionEntry {
     state: Arc<Mutex<Session>>,
     last_used: Instant,
+    /// The identity it was filed under, `None` without authentication.
+    ///
+    /// Kept beside the key rather than parsed back out of it: an owner is
+    /// itself `<user>`[`IDENTITY_SEPARATOR`]`<tenant>`, so splitting a key to
+    /// find one is a guess about which separator is which.
+    owner: Option<String>,
+}
+
+impl SessionEntry {
+    /// Whether forgetting this session would orphan work still in flight.
+    ///
+    /// The session lock is released before the store is asked, so the only
+    /// locks ever nested here are table, then session, then task store - and
+    /// nothing takes the table while holding either of the other two.
+    ///
+    /// A store that cannot be read (a poisoned lock) answers nothing to
+    /// anybody, so it has no running work left to protect.
+    fn has_running_tasks(&self) -> bool {
+        let tasks = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .tasks
+            .clone();
+        tasks.is_some_and(|store| store.running().is_ok_and(|running| running > 0))
+    }
 }
 
 /// The live sessions, keyed by the id handed out in `Mcp-Session-Id`.
@@ -326,6 +366,10 @@ struct SessionEntry {
 /// Each session is behind its own lock, so two requests in the *same* session
 /// serialize only while state is handed over and taken back - never while a
 /// tool runs - and two requests in different sessions never contend at all.
+///
+/// Lock order is table, then session, then task store. Eviction is the one
+/// path that nests, and it goes in that order; every other path takes one of
+/// them at a time.
 #[derive(Default)]
 struct Sessions {
     live: Mutex<HashMap<String, SessionEntry>>,
@@ -408,6 +452,11 @@ impl Sessions {
 
     /// Put the session back, and say whether it is worth telling the client
     /// about.
+    ///
+    /// `None` also when keeping it would have cost somebody else their running
+    /// tasks: a full table whose every other session has work in flight
+    /// evicts the newcomer rather than one of them, and an id for a session
+    /// that is already gone is not worth handing out.
     fn check_in(
         &self,
         owner: Option<&str>,
@@ -431,14 +480,23 @@ impl Sessions {
 
         let mut table = self.table();
         table.insert(
-            key,
+            key.clone(),
             SessionEntry {
                 state,
                 last_used: Instant::now(),
+                owner: owner.map(str::to_string),
             },
         );
-        Self::evict_oldest(&mut table);
-        Some(id)
+        // The identity's own ceiling first, so a tenant over it pays with its
+        // own sessions before the shared one is consulted at all.
+        if let Some(owner) = owner {
+            Self::evict_over(&mut table, MAX_SESSIONS_PER_OWNER, |entry| {
+                entry.owner.as_deref() == Some(owner)
+            });
+        }
+        Self::evict_over(&mut table, MAX_SESSIONS, |_| true);
+
+        table.contains_key(&key).then_some(id)
     }
 
     /// Forget a session, as `DELETE` asks.
@@ -452,25 +510,46 @@ impl Sessions {
         table.retain(|_, entry| now.duration_since(entry.last_used) < SESSION_IDLE_TIMEOUT);
     }
 
-    /// Keep the table under its ceiling, least recently used first.
-    fn evict_oldest(table: &mut HashMap<String, SessionEntry>) {
-        while table.len() > MAX_SESSIONS {
-            // Compared, not keyed: `min_by_key` would clone every id it looked
-            // at, on every eviction, to break a tie between two identical
-            // instants.
-            let Some(oldest) = table
-                .iter()
-                .min_by(|(left_id, left), (right_id, right)| {
-                    left.last_used
-                        .cmp(&right.last_used)
-                        .then_with(|| left_id.cmp(right_id))
-                })
-                .map(|(id, _)| id.clone())
-            else {
+    /// Keep the sessions `in_pool` selects at or under `ceiling`.
+    ///
+    /// Least recently used first, **among sessions with no running tasks**:
+    /// evicting a session drops its task store, and the workers still running
+    /// in it would finish into a store nobody can reach. A session with running
+    /// tasks goes only when every session in the pool has some, because the
+    /// ceiling is still a ceiling.
+    fn evict_over(
+        table: &mut HashMap<String, SessionEntry>,
+        ceiling: usize,
+        in_pool: impl Fn(&SessionEntry) -> bool,
+    ) {
+        while table.values().filter(|entry| in_pool(entry)).count() > ceiling {
+            let victim = Self::least_recently_used(table, |entry| {
+                in_pool(entry) && !entry.has_running_tasks()
+            })
+            .or_else(|| Self::least_recently_used(table, &in_pool));
+            let Some(victim) = victim else {
                 return;
             };
-            table.remove(&oldest);
+            table.remove(&victim);
         }
+    }
+
+    /// The key of the least recently used session `eligible` accepts.
+    fn least_recently_used(
+        table: &HashMap<String, SessionEntry>,
+        eligible: impl Fn(&SessionEntry) -> bool,
+    ) -> Option<String> {
+        // Compared, not keyed: `min_by_key` would clone every id it looked at,
+        // on every eviction, to break a tie between two identical instants.
+        table
+            .iter()
+            .filter(|(_, entry)| eligible(entry))
+            .min_by(|(left_id, left), (right_id, right)| {
+                left.last_used
+                    .cmp(&right.last_used)
+                    .then_with(|| left_id.cmp(right_id))
+            })
+            .map(|(id, _)| id.clone())
     }
 }
 
@@ -1661,6 +1740,317 @@ mod tests {
         let first = sse.find("notifications/message").unwrap();
         let second = sse.find("\"result\"").unwrap();
         assert!(first < second, "{sse}");
+    }
+}
+
+/// The session table's ceilings, driven directly so which session is least
+/// recently used is a fact the test sets rather than a race with the clock.
+#[cfg(test)]
+mod session_table_tests {
+    use super::*;
+    use crate::tasks::{TaskOutcome, TaskStatus};
+
+    /// A table, and a clock this test owns.
+    ///
+    /// Every session filed is aged to `epoch + n ms` afterwards, `n` counting
+    /// up, so filing order *is* recency order regardless of how coarse
+    /// `Instant` is here. `epoch` is a minute in the past, so a session still
+    /// being checked in - stamped `now` - is always the newest in the table
+    /// while its own eviction runs, exactly as it is in production.
+    struct Table {
+        sessions: Sessions,
+        epoch: Instant,
+        filed: u64,
+    }
+
+    impl Table {
+        fn new() -> Self {
+            Self {
+                sessions: Sessions::default(),
+                epoch: Instant::now()
+                    .checked_sub(Duration::from_secs(60))
+                    .expect("a monotonic clock at least a minute old"),
+                filed: 0,
+            }
+        }
+
+        /// Check in a session worth keeping, with this much work in it.
+        fn file(&mut self, owner: Option<&str>, id: &str, tasks: Work) -> Option<String> {
+            let session = Session {
+                initialized: true,
+                tasks: tasks.store(),
+                ..Default::default()
+            };
+            let kept = self
+                .sessions
+                .check_in(owner, id.to_string(), Arc::new(Mutex::new(session)));
+
+            if let Some(entry) = self.sessions.table().get_mut(&Sessions::key(owner, id)) {
+                entry.last_used = self.epoch + Duration::from_millis(self.filed);
+            }
+            self.filed += 1;
+            kept
+        }
+
+        fn has(&self, owner: Option<&str>, id: &str) -> bool {
+            self.sessions
+                .table()
+                .contains_key(&Sessions::key(owner, id))
+        }
+
+        fn owned_by(&self, owner: Option<&str>) -> usize {
+            self.sessions
+                .table()
+                .values()
+                .filter(|entry| entry.owner.as_deref() == owner)
+                .count()
+        }
+
+        fn len(&self) -> usize {
+            self.sessions.table().len()
+        }
+    }
+
+    /// What a session's task store holds.
+    #[derive(Clone, Copy)]
+    enum Work {
+        None,
+        Running,
+        Finished,
+    }
+
+    impl Work {
+        fn store(self) -> Option<Arc<TaskStore>> {
+            let store = Arc::new(TaskStore::new(Default::default()));
+            match self {
+                Work::None => return None,
+                Work::Running => {
+                    store.create(None, None).expect("a task");
+                }
+                Work::Finished => {
+                    let (task, _) = store.create(None, None).expect("a task");
+                    store
+                        .finish(
+                            &task.task_id,
+                            TaskStatus::Completed,
+                            TaskOutcome::Value(serde_json::json!({})),
+                        )
+                        .expect("finished");
+                }
+            }
+            Some(store)
+        }
+    }
+
+    #[test]
+    fn one_identity_flooding_the_table_does_not_evict_another_identitys_session() {
+        // M6. One LRU across every tenant meant one tenant sending 257
+        // `initialize`s evicted every other tenant's session.
+        let mut table = Table::new();
+        table.file(Some("bob"), "b0", Work::None);
+
+        for n in 0..=MAX_SESSIONS {
+            table.file(Some("alice"), &format!("a{n}"), Work::None);
+        }
+
+        assert!(
+            table.has(Some("bob"), "b0"),
+            "alice's flood evicted bob's session"
+        );
+        assert_eq!(table.owned_by(Some("alice")), MAX_SESSIONS_PER_OWNER);
+        assert_eq!(table.owned_by(Some("bob")), 1);
+    }
+
+    #[test]
+    fn an_identity_over_its_ceiling_loses_its_own_least_recently_used_session() {
+        let mut table = Table::new();
+        table.file(Some("bob"), "b0", Work::None);
+        for n in 0..MAX_SESSIONS_PER_OWNER {
+            assert!(
+                table
+                    .file(Some("alice"), &format!("a{n}"), Work::None)
+                    .is_some()
+            );
+        }
+        assert!(
+            table.has(Some("alice"), "a0"),
+            "at the ceiling, not over it"
+        );
+
+        let kept = table.file(Some("alice"), "newest", Work::None);
+
+        assert_eq!(kept.as_deref(), Some("newest"));
+        assert!(!table.has(Some("alice"), "a0"), "the oldest should go");
+        for n in 1..MAX_SESSIONS_PER_OWNER {
+            assert!(table.has(Some("alice"), &format!("a{n}")), "a{n} went");
+        }
+        assert!(table.has(Some("bob"), "b0"));
+        assert_eq!(table.owned_by(Some("alice")), MAX_SESSIONS_PER_OWNER);
+    }
+
+    #[test]
+    fn an_identity_over_its_ceiling_keeps_the_session_with_running_tasks() {
+        // Its oldest session has a task in flight, so its oldest *idle* one
+        // goes instead.
+        let mut table = Table::new();
+        table.file(Some("alice"), "busy", Work::Running);
+        for n in 1..=MAX_SESSIONS_PER_OWNER {
+            table.file(Some("alice"), &format!("a{n}"), Work::None);
+        }
+
+        assert!(
+            table.has(Some("alice"), "busy"),
+            "its running task was dropped"
+        );
+        assert!(!table.has(Some("alice"), "a1"));
+        assert_eq!(table.owned_by(Some("alice")), MAX_SESSIONS_PER_OWNER);
+    }
+
+    #[test]
+    fn a_session_with_running_tasks_survives_pressure_that_evicts_idle_ones() {
+        // The other half of M6: evicting a session drops its store, and its
+        // workers finish into an orphan. Anonymous, so only the shared ceiling
+        // applies - and that is unchanged apart from this.
+        let mut table = Table::new();
+        table.file(None, "busy", Work::Running);
+        for n in 0..MAX_SESSIONS + 10 {
+            table.file(None, &format!("idle{n}"), Work::None);
+        }
+
+        assert!(
+            table.has(None, "busy"),
+            "the session with a running task went"
+        );
+        assert_eq!(table.len(), MAX_SESSIONS);
+        // The eleven that went are the eleven oldest idle ones.
+        for n in 0..11 {
+            assert!(!table.has(None, &format!("idle{n}")), "idle{n} survived");
+        }
+        assert!(table.has(None, "idle11"));
+    }
+
+    #[test]
+    fn a_finished_task_does_not_protect_its_session() {
+        // Only work still in flight is worth protecting; a finished task's
+        // result is the client's to collect, not a claim on the table.
+        let mut table = Table::new();
+        table.file(None, "done", Work::Finished);
+        for n in 0..MAX_SESSIONS {
+            table.file(None, &format!("idle{n}"), Work::None);
+        }
+
+        assert!(!table.has(None, "done"));
+        assert!(table.has(None, "idle0"));
+        assert_eq!(table.len(), MAX_SESSIONS);
+    }
+
+    #[test]
+    fn the_ceiling_holds_when_every_session_has_running_tasks() {
+        // Preference, not exemption: a table full of running work still has a
+        // ceiling, and the least recently used goes.
+        let mut table = Table::new();
+        for n in 0..=MAX_SESSIONS {
+            table.file(None, &format!("busy{n}"), Work::Running);
+        }
+
+        assert_eq!(table.len(), MAX_SESSIONS);
+        assert!(!table.has(None, "busy0"));
+        assert!(table.has(None, "busy1"));
+        assert!(table.has(None, &format!("busy{MAX_SESSIONS}")));
+    }
+
+    #[test]
+    fn a_newcomer_with_nothing_running_is_the_one_that_goes_from_a_busy_table() {
+        // Every other session has work in flight, so keeping this one would
+        // cost somebody theirs. It goes instead, and its id is not handed out:
+        // an id for a session that is already gone is a `404` waiting to
+        // happen.
+        let mut table = Table::new();
+        for n in 0..MAX_SESSIONS {
+            table.file(None, &format!("busy{n}"), Work::Running);
+        }
+
+        let kept = table.file(None, "newcomer", Work::None);
+
+        assert_eq!(kept, None);
+        assert!(!table.has(None, "newcomer"));
+        assert!(table.has(None, "busy0"));
+        assert_eq!(table.len(), MAX_SESSIONS);
+    }
+
+    #[test]
+    fn anonymous_sessions_have_no_per_identity_ceiling() {
+        // There is no identity to count by under plain `serve`.
+        let mut table = Table::new();
+        for n in 0..MAX_SESSIONS_PER_OWNER * 2 {
+            table.file(None, &format!("s{n}"), Work::None);
+        }
+        assert_eq!(table.len(), MAX_SESSIONS_PER_OWNER * 2);
+        assert!(table.has(None, "s0"));
+    }
+
+    #[test]
+    fn eviction_under_concurrent_use_does_not_deadlock() {
+        // Eviction is the one path that nests locks - table, session, task
+        // store - and request threads take a session's lock and then its
+        // store's (`worth_keeping`) on their own. Run both at once under
+        // eviction pressure, and fail on a deadline rather than hanging.
+        let sessions = Arc::new(Sessions::default());
+        let (done, finished) = std::sync::mpsc::channel();
+
+        let shared = Arc::new(Mutex::new(Session {
+            initialized: true,
+            tasks: Work::Running.store(),
+            ..Default::default()
+        }));
+
+        let mut workers = Vec::new();
+        for worker in 0..8 {
+            let (sessions, shared, done) =
+                (Arc::clone(&sessions), Arc::clone(&shared), done.clone());
+            workers.push(std::thread::spawn(move || {
+                let owner = format!("owner{}", worker % 4);
+                for n in 0..200 {
+                    let work = if n % 3 == 0 {
+                        Work::Running
+                    } else {
+                        Work::None
+                    };
+                    let state = Arc::new(Mutex::new(Session {
+                        initialized: true,
+                        tasks: work.store(),
+                        ..Default::default()
+                    }));
+                    sessions.check_in(Some(&owner), format!("{worker}-{n}"), state);
+                    // The same session re-checked in from every thread, the
+                    // way concurrent requests in one session do.
+                    sessions.check_in(Some(&owner), "shared".to_string(), Arc::clone(&shared));
+                    let _ = sessions.checkout(Some(&owner), Some("shared"));
+                }
+                let _ = done.send(());
+            }));
+        }
+        drop(done);
+
+        for _ in 0..8 {
+            finished
+                .recv_timeout(Duration::from_secs(30))
+                .expect("a worker deadlocked");
+        }
+        for worker in workers {
+            worker.join().expect("a worker panicked");
+        }
+
+        let table = sessions.table();
+        assert!(table.len() <= MAX_SESSIONS);
+        for owner in 0..4 {
+            let owner = format!("owner{owner}");
+            let held = table
+                .values()
+                .filter(|entry| entry.owner.as_deref() == Some(owner.as_str()))
+                .count();
+            assert!(held <= MAX_SESSIONS_PER_OWNER, "{owner} holds {held}");
+        }
     }
 }
 
@@ -4634,6 +5024,40 @@ mod http_server_tests {
 
             assert!(error.to_string().contains("no tools for you"), "{error}");
             assert!(TcpStream::connect(&addr).is_err());
+        }
+
+        #[test]
+        fn test_one_tenant_opening_sessions_cannot_push_out_anothers() {
+            // M6 on the wire. The table is shared by every identity, and it
+            // used to be one LRU: alice opening one session more than the
+            // whole table holds evicted bob's, and his next request was `404`.
+            let addr = spawn_protected_server();
+            let alice = make_token("alice", "tenant-a");
+            let bob = make_token("bob", "tenant-b");
+            let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+
+            let (_, bobs) = http_post_in_session(&addr, init, Some(&bob), None);
+            let bobs = bobs.expect("an initialized session is worth an id");
+
+            let mut alices = Vec::new();
+            for _ in 0..=super::MAX_SESSIONS {
+                let (_, session) = http_post_in_session(&addr, init, Some(&alice), None);
+                alices.push(session.expect("alice's newest session is kept"));
+            }
+
+            let (body, _) = http_post_in_session(&addr, PING, Some(&bob), Some(&bobs));
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            assert!(
+                parsed["result"].is_object(),
+                "bob's session was evicted by alice's: {body}"
+            );
+
+            // Alice's own oldest went to make room for her newest.
+            let (body, _) = http_post_in_session(&addr, PING, Some(&alice), Some(&alices[0]));
+            assert!(body.contains("unknown or terminated session"), "{body}");
+            let newest = alices.last().unwrap();
+            let (body, _) = http_post_in_session(&addr, PING, Some(&alice), Some(newest));
+            assert!(body.contains(r#""result""#), "{body}");
         }
 
         #[test]

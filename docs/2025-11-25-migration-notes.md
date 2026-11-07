@@ -931,8 +931,14 @@ The consequences are worth stating plainly:
   that wants to resolve a `taskId` on a later request must send the session id
   it was given. This is a behavior change from the S6 fix, which made the store
   process-wide; process-wide is exactly what N3 was about.
-- the table is swept at 30 minutes idle and bounded at 256 sessions,
-  least-recently-used first
+- the table is swept at 30 minutes idle and bounded at 256 sessions, and under
+  `serve_with_auth` at 32 per identity, so one tenant opening sessions in a
+  loop evicts its own rather than everyone else's. Over either ceiling the
+  least recently used session **with no running tasks** goes first — evicting
+  a session drops its task store, and its workers would finish into a store
+  nobody can reach. One with running tasks goes only when every candidate has
+  some. (This bullet used to read "least-recently-used first", one LRU across
+  every tenant; that was review finding M6 of 2026-11-06.)
 
 ---
 
