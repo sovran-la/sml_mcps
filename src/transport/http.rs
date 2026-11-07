@@ -124,7 +124,7 @@ impl Transport for HttpTransport {
 //
 
 use crate::IDENTITY_SEPARATOR;
-use crate::server::{LogLevel, Server, ServerConfig, TaskContext};
+use crate::server::{Blueprint, LogLevel, Server, ServerConfig, TaskContext};
 use crate::tasks::{TaskStore, random_hex_id};
 use crate::transport::OriginPolicy;
 use crate::transport::http1::{self, BodyError, Limits, MIN_TIMEOUT, Method, Request, Response};
@@ -135,7 +135,8 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "auth")]
 use crate::auth::{Claims, JwtValidator, ProtectedResourceMetadata, unauthorized_challenge};
 
-/// Setup function type for configuring tools on each request
+/// Setup function type: registers tools, resources and prompts, once, at serve
+/// time.
 type SetupFn<C> = Box<dyn Fn(&mut Server<C>) -> Result<()> + Send + Sync>;
 
 /// A ready-to-send HTTP response with an owned body.
@@ -144,11 +145,25 @@ type HttpResponse = Response;
 /// The header carrying the session id, per transports §Session Management.
 const SESSION_HEADER: &str = "Mcp-Session-Id";
 
-/// How many sessions to remember.
+/// How many sessions to remember, across every identity.
 ///
 /// Anyone who can reach the endpoint can start one, so this is bounded like
-/// everything else a peer controls; the least recently used goes first.
+/// everything else a peer controls. Over it, the least recently used session
+/// with no running tasks goes first; one with running tasks goes only when
+/// every session has some - see [`Sessions::evict_over`].
 const MAX_SESSIONS: usize = 256;
+
+/// How many sessions one authenticated identity may hold.
+///
+/// [`MAX_SESSIONS`] is one table shared by every tenant, so without this an
+/// identity sending `initialize` in a loop pushes every other tenant's sessions
+/// out - and their tasks with them. Past this many, the identity's *own* least
+/// recently used session goes, by the same rule as the global ceiling. Eight
+/// identities at the cap fill the table, so no single one can.
+///
+/// Under plain `serve` there is no identity to count by: those sessions meet
+/// [`MAX_SESSIONS`] alone, which is all an unauthenticated listener can do.
+const MAX_SESSIONS_PER_OWNER: usize = 32;
 
 /// How long a session survives without being used.
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -204,8 +219,9 @@ fn empty_response(status: u16) -> HttpResponse {
 
 /// State that belongs to one client's session rather than to one request.
 ///
-/// A `Server` is built per request here, so anything the client established
-/// earlier - the log level it asked for, what it said it could do, the revision
+/// A `Server` is built per request here - from the [`Blueprint`] made once at
+/// serve time, so registrations carry over and nothing else does - so anything
+/// the client established earlier - the log level it asked for, what it said it could do, the revision
 /// it negotiated, the tasks it started - is gone by the time the next request
 /// arrives unless it is kept somewhere that outlives the request.
 ///
@@ -317,6 +333,32 @@ fn declares_something(capabilities: &ClientCapabilities) -> bool {
 struct SessionEntry {
     state: Arc<Mutex<Session>>,
     last_used: Instant,
+    /// The identity it was filed under, `None` without authentication.
+    ///
+    /// Kept beside the key rather than parsed back out of it: an owner is
+    /// itself `<user>`[`IDENTITY_SEPARATOR`]`<tenant>`, so splitting a key to
+    /// find one is a guess about which separator is which.
+    owner: Option<String>,
+}
+
+impl SessionEntry {
+    /// Whether forgetting this session would orphan work still in flight.
+    ///
+    /// The session lock is released before the store is asked, so the only
+    /// locks ever nested here are table, then session, then task store - and
+    /// nothing takes the table while holding either of the other two.
+    ///
+    /// A store that cannot be read (a poisoned lock) answers nothing to
+    /// anybody, so it has no running work left to protect.
+    fn has_running_tasks(&self) -> bool {
+        let tasks = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .tasks
+            .clone();
+        tasks.is_some_and(|store| store.running().is_ok_and(|running| running > 0))
+    }
 }
 
 /// The live sessions, keyed by the id handed out in `Mcp-Session-Id`.
@@ -324,6 +366,10 @@ struct SessionEntry {
 /// Each session is behind its own lock, so two requests in the *same* session
 /// serialize only while state is handed over and taken back - never while a
 /// tool runs - and two requests in different sessions never contend at all.
+///
+/// Lock order is table, then session, then task store. Eviction is the one
+/// path that nests, and it goes in that order; every other path takes one of
+/// them at a time.
 #[derive(Default)]
 struct Sessions {
     live: Mutex<HashMap<String, SessionEntry>>,
@@ -406,6 +452,11 @@ impl Sessions {
 
     /// Put the session back, and say whether it is worth telling the client
     /// about.
+    ///
+    /// `None` also when keeping it would have cost somebody else their running
+    /// tasks: a full table whose every other session has work in flight
+    /// evicts the newcomer rather than one of them, and an id for a session
+    /// that is already gone is not worth handing out.
     fn check_in(
         &self,
         owner: Option<&str>,
@@ -429,14 +480,23 @@ impl Sessions {
 
         let mut table = self.table();
         table.insert(
-            key,
+            key.clone(),
             SessionEntry {
                 state,
                 last_used: Instant::now(),
+                owner: owner.map(str::to_string),
             },
         );
-        Self::evict_oldest(&mut table);
-        Some(id)
+        // The identity's own ceiling first, so a tenant over it pays with its
+        // own sessions before the shared one is consulted at all.
+        if let Some(owner) = owner {
+            Self::evict_over(&mut table, MAX_SESSIONS_PER_OWNER, |entry| {
+                entry.owner.as_deref() == Some(owner)
+            });
+        }
+        Self::evict_over(&mut table, MAX_SESSIONS, |_| true);
+
+        table.contains_key(&key).then_some(id)
     }
 
     /// Forget a session, as `DELETE` asks.
@@ -450,25 +510,46 @@ impl Sessions {
         table.retain(|_, entry| now.duration_since(entry.last_used) < SESSION_IDLE_TIMEOUT);
     }
 
-    /// Keep the table under its ceiling, least recently used first.
-    fn evict_oldest(table: &mut HashMap<String, SessionEntry>) {
-        while table.len() > MAX_SESSIONS {
-            // Compared, not keyed: `min_by_key` would clone every id it looked
-            // at, on every eviction, to break a tie between two identical
-            // instants.
-            let Some(oldest) = table
-                .iter()
-                .min_by(|(left_id, left), (right_id, right)| {
-                    left.last_used
-                        .cmp(&right.last_used)
-                        .then_with(|| left_id.cmp(right_id))
-                })
-                .map(|(id, _)| id.clone())
-            else {
+    /// Keep the sessions `in_pool` selects at or under `ceiling`.
+    ///
+    /// Least recently used first, **among sessions with no running tasks**:
+    /// evicting a session drops its task store, and the workers still running
+    /// in it would finish into a store nobody can reach. A session with running
+    /// tasks goes only when every session in the pool has some, because the
+    /// ceiling is still a ceiling.
+    fn evict_over(
+        table: &mut HashMap<String, SessionEntry>,
+        ceiling: usize,
+        in_pool: impl Fn(&SessionEntry) -> bool,
+    ) {
+        while table.values().filter(|entry| in_pool(entry)).count() > ceiling {
+            let victim = Self::least_recently_used(table, |entry| {
+                in_pool(entry) && !entry.has_running_tasks()
+            })
+            .or_else(|| Self::least_recently_used(table, &in_pool));
+            let Some(victim) = victim else {
                 return;
             };
-            table.remove(&oldest);
+            table.remove(&victim);
         }
+    }
+
+    /// The key of the least recently used session `eligible` accepts.
+    fn least_recently_used(
+        table: &HashMap<String, SessionEntry>,
+        eligible: impl Fn(&SessionEntry) -> bool,
+    ) -> Option<String> {
+        // Compared, not keyed: `min_by_key` would clone every id it looked at,
+        // on every eviction, to break a tie between two identical instants.
+        table
+            .iter()
+            .filter(|(_, entry)| eligible(entry))
+            .min_by(|(left_id, left), (right_id, right)| {
+                left.last_used
+                    .cmp(&right.last_used)
+                    .then_with(|| left_id.cmp(right_id))
+            })
+            .map(|(id, _)| id.clone())
     }
 }
 
@@ -890,13 +971,46 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
 
     /// Configure tools via a setup closure
     ///
-    /// The closure is called for each request to set up a fresh server.
+    /// The closure is called **once**, when [`serve`](Self::serve) (or any of
+    /// its siblings) starts, on a server whose registrations - tools,
+    /// resources, resource templates, prompts, and
+    /// [`enable_tasks`](Server::enable_tasks) - every request then shares.
+    /// Each request still gets a fresh `Server` and its session's own state;
+    /// what it does not get is its own copy of every tool, rebuilt and with
+    /// every schema recompiled, which is what calling this per request cost.
+    ///
+    /// Two consequences of running once:
+    ///
+    /// - **An `Err` from the closure fails `serve` at startup**, before the
+    ///   socket is bound, instead of failing every request. A panic in it
+    ///   unwinds out of `serve` the same way.
+    /// - **Every request shares the same tool instances**, concurrently. A
+    ///   tool holding state of its own (behind its own lock) now keeps it
+    ///   across requests rather than starting fresh on each; state meant to be
+    ///   per request belongs in the context the factory builds.
+    /// - Only registrations carry over. Session state set here - a log level,
+    ///   client capabilities, `set_initialized` - belongs to a session, not to
+    ///   the server, and every request starts from the session's own.
     pub fn with_tools<F>(mut self, setup: F) -> Self
     where
         F: Fn(&mut Server<C>) -> Result<()> + Send + Sync + 'static,
     {
         self.setup = Some(Box::new(setup));
         self
+    }
+
+    /// Run the setup closure, once, and keep what it registered.
+    ///
+    /// Every request's server is built from this rather than by running the
+    /// closure again: [`Server::add_tool`] compiles each tool's input and
+    /// output schemas, `pattern` regexes included, and doing that per `POST`
+    /// made every request pay for every tool.
+    fn blueprint(&self) -> Result<Blueprint<C>> {
+        let mut server: Server<C> = Server::new(self.config.clone());
+        if let Some(setup) = &self.setup {
+            setup(&mut server)?;
+        }
+        Ok(server.into_blueprint())
     }
 
     /// Run the transport-level checks every request must pass, regardless of
@@ -1108,6 +1222,11 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
     where
         F: Fn() -> C + Send + Sync + 'static,
     {
+        // Before anything is announced or bound: a setup that cannot register
+        // its tools is a server that cannot serve, and saying so once, here,
+        // beats answering every request with the same error.
+        let blueprint = self.blueprint()?;
+
         eprintln!(
             "MCP HTTP server `{}` listening on {}{}",
             self.config.name, addr, self.endpoint
@@ -1125,7 +1244,13 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
                 } else {
                     // No authorization context, so requestors cannot be told
                     // apart: tasks stay reachable by id but are not listable.
-                    self.respond(request, TaskContext::Anonymous, None, &context_factory)
+                    self.respond(
+                        request,
+                        &blueprint,
+                        TaskContext::Anonymous,
+                        None,
+                        &context_factory,
+                    )
                 }
             })
         })
@@ -1195,6 +1320,8 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
             ));
         }
 
+        let blueprint = self.blueprint()?;
+
         eprintln!(
             "MCP HTTP server `{}` (authenticated) listening on {}{}",
             self.config.name, addr, self.endpoint
@@ -1205,7 +1332,7 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
             self.trace(|| format!("{} {}", request.method(), request.target()));
 
             self.contained(request, |request| {
-                self.authenticated_response(request, &validator, &context_factory)
+                self.authenticated_response(request, &blueprint, &validator, &context_factory)
             })
         })
     }
@@ -1218,6 +1345,7 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
     fn authenticated_response<F>(
         &self,
         request: &mut Request<'_>,
+        blueprint: &Blueprint<C>,
         validator: &JwtValidator,
         context_factory: &F,
     ) -> HttpResponse
@@ -1280,6 +1408,7 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
         let owner = owner_of(&claims);
         self.respond(
             request,
+            blueprint,
             TaskContext::Owner(owner.clone()),
             Some(&owner),
             || context_factory(&claims),
@@ -1309,6 +1438,7 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
     fn respond(
         &self,
         request: &mut Request<'_>,
+        blueprint: &Blueprint<C>,
         task_context: TaskContext,
         owner: Option<&str>,
         make_context: impl FnOnce() -> C,
@@ -1329,7 +1459,8 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
         };
         self.trace(|| format!("  Request: {}", body));
 
-        let response = self.finish(self.guarded(body, task_context, make_context, &session));
+        let response =
+            self.finish(self.guarded(body, blueprint, task_context, make_context, &session));
 
         // A session is only advertised once it holds something a later request
         // could want, so a client that only ever pings is never handed an id.
@@ -1370,7 +1501,7 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
     /// [`process_request`](Self::process_request) with the request's panics
     /// contained.
     ///
-    /// An unwinding tool, setup closure, or context factory used to take the
+    /// An unwinding tool or context factory used to take the
     /// accept loop with it: the client saw a dropped connection and the server
     /// stopped serving *everyone*. Thread-per-request narrows the blast radius
     /// to one worker, but a panic still has to come back as a JSON-RPC error
@@ -1378,13 +1509,14 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
     fn guarded(
         &self,
         body: String,
+        blueprint: &Blueprint<C>,
         task_context: TaskContext,
         make_context: impl FnOnce() -> C,
         session: &Mutex<Session>,
     ) -> Result<Processed> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut ctx = make_context();
-            self.process_request(body, &mut ctx, task_context, session)
+            self.process_request(body, blueprint, &mut ctx, task_context, session)
         }))
         .unwrap_or_else(|payload| {
             Err(McpError::Internal(format!(
@@ -1398,17 +1530,18 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
     fn process_request(
         &self,
         body: String,
+        blueprint: &Blueprint<C>,
         ctx: &mut C,
         task_context: TaskContext,
         session: &Mutex<Session>,
     ) -> Result<Processed> {
-        // Create fresh server
-        let mut server: Server<C> = Server::new(self.config.clone());
-
-        // Set up tools
-        if let Some(ref setup) = self.setup {
-            setup(&mut server)?;
-        }
+        // A fresh server with the registrations made once at serve time:
+        // shared handles, so no tool is rebuilt and no schema recompiled. The
+        // task store `apply` hands it is a new one, exactly as running
+        // `enable_tasks` again used to; `restore` swaps in the session's own
+        // store once the session has one.
+        let mut server: Server<C> = Server::new(blueprint.config().clone());
+        blueprint.apply(&mut server);
 
         server.set_task_context(task_context);
 
@@ -1607,6 +1740,317 @@ mod tests {
         let first = sse.find("notifications/message").unwrap();
         let second = sse.find("\"result\"").unwrap();
         assert!(first < second, "{sse}");
+    }
+}
+
+/// The session table's ceilings, driven directly so which session is least
+/// recently used is a fact the test sets rather than a race with the clock.
+#[cfg(test)]
+mod session_table_tests {
+    use super::*;
+    use crate::tasks::{TaskOutcome, TaskStatus};
+
+    /// A table, and a clock this test owns.
+    ///
+    /// Every session filed is aged to `epoch + n ms` afterwards, `n` counting
+    /// up, so filing order *is* recency order regardless of how coarse
+    /// `Instant` is here. `epoch` is a minute in the past, so a session still
+    /// being checked in - stamped `now` - is always the newest in the table
+    /// while its own eviction runs, exactly as it is in production.
+    struct Table {
+        sessions: Sessions,
+        epoch: Instant,
+        filed: u64,
+    }
+
+    impl Table {
+        fn new() -> Self {
+            Self {
+                sessions: Sessions::default(),
+                epoch: Instant::now()
+                    .checked_sub(Duration::from_secs(60))
+                    .expect("a monotonic clock at least a minute old"),
+                filed: 0,
+            }
+        }
+
+        /// Check in a session worth keeping, with this much work in it.
+        fn file(&mut self, owner: Option<&str>, id: &str, tasks: Work) -> Option<String> {
+            let session = Session {
+                initialized: true,
+                tasks: tasks.store(),
+                ..Default::default()
+            };
+            let kept = self
+                .sessions
+                .check_in(owner, id.to_string(), Arc::new(Mutex::new(session)));
+
+            if let Some(entry) = self.sessions.table().get_mut(&Sessions::key(owner, id)) {
+                entry.last_used = self.epoch + Duration::from_millis(self.filed);
+            }
+            self.filed += 1;
+            kept
+        }
+
+        fn has(&self, owner: Option<&str>, id: &str) -> bool {
+            self.sessions
+                .table()
+                .contains_key(&Sessions::key(owner, id))
+        }
+
+        fn owned_by(&self, owner: Option<&str>) -> usize {
+            self.sessions
+                .table()
+                .values()
+                .filter(|entry| entry.owner.as_deref() == owner)
+                .count()
+        }
+
+        fn len(&self) -> usize {
+            self.sessions.table().len()
+        }
+    }
+
+    /// What a session's task store holds.
+    #[derive(Clone, Copy)]
+    enum Work {
+        None,
+        Running,
+        Finished,
+    }
+
+    impl Work {
+        fn store(self) -> Option<Arc<TaskStore>> {
+            let store = Arc::new(TaskStore::new(Default::default()));
+            match self {
+                Work::None => return None,
+                Work::Running => {
+                    store.create(None, None).expect("a task");
+                }
+                Work::Finished => {
+                    let (task, _) = store.create(None, None).expect("a task");
+                    store
+                        .finish(
+                            &task.task_id,
+                            TaskStatus::Completed,
+                            TaskOutcome::Value(serde_json::json!({})),
+                        )
+                        .expect("finished");
+                }
+            }
+            Some(store)
+        }
+    }
+
+    #[test]
+    fn one_identity_flooding_the_table_does_not_evict_another_identitys_session() {
+        // M6. One LRU across every tenant meant one tenant sending 257
+        // `initialize`s evicted every other tenant's session.
+        let mut table = Table::new();
+        table.file(Some("bob"), "b0", Work::None);
+
+        for n in 0..=MAX_SESSIONS {
+            table.file(Some("alice"), &format!("a{n}"), Work::None);
+        }
+
+        assert!(
+            table.has(Some("bob"), "b0"),
+            "alice's flood evicted bob's session"
+        );
+        assert_eq!(table.owned_by(Some("alice")), MAX_SESSIONS_PER_OWNER);
+        assert_eq!(table.owned_by(Some("bob")), 1);
+    }
+
+    #[test]
+    fn an_identity_over_its_ceiling_loses_its_own_least_recently_used_session() {
+        let mut table = Table::new();
+        table.file(Some("bob"), "b0", Work::None);
+        for n in 0..MAX_SESSIONS_PER_OWNER {
+            assert!(
+                table
+                    .file(Some("alice"), &format!("a{n}"), Work::None)
+                    .is_some()
+            );
+        }
+        assert!(
+            table.has(Some("alice"), "a0"),
+            "at the ceiling, not over it"
+        );
+
+        let kept = table.file(Some("alice"), "newest", Work::None);
+
+        assert_eq!(kept.as_deref(), Some("newest"));
+        assert!(!table.has(Some("alice"), "a0"), "the oldest should go");
+        for n in 1..MAX_SESSIONS_PER_OWNER {
+            assert!(table.has(Some("alice"), &format!("a{n}")), "a{n} went");
+        }
+        assert!(table.has(Some("bob"), "b0"));
+        assert_eq!(table.owned_by(Some("alice")), MAX_SESSIONS_PER_OWNER);
+    }
+
+    #[test]
+    fn an_identity_over_its_ceiling_keeps_the_session_with_running_tasks() {
+        // Its oldest session has a task in flight, so its oldest *idle* one
+        // goes instead.
+        let mut table = Table::new();
+        table.file(Some("alice"), "busy", Work::Running);
+        for n in 1..=MAX_SESSIONS_PER_OWNER {
+            table.file(Some("alice"), &format!("a{n}"), Work::None);
+        }
+
+        assert!(
+            table.has(Some("alice"), "busy"),
+            "its running task was dropped"
+        );
+        assert!(!table.has(Some("alice"), "a1"));
+        assert_eq!(table.owned_by(Some("alice")), MAX_SESSIONS_PER_OWNER);
+    }
+
+    #[test]
+    fn a_session_with_running_tasks_survives_pressure_that_evicts_idle_ones() {
+        // The other half of M6: evicting a session drops its store, and its
+        // workers finish into an orphan. Anonymous, so only the shared ceiling
+        // applies - and that is unchanged apart from this.
+        let mut table = Table::new();
+        table.file(None, "busy", Work::Running);
+        for n in 0..MAX_SESSIONS + 10 {
+            table.file(None, &format!("idle{n}"), Work::None);
+        }
+
+        assert!(
+            table.has(None, "busy"),
+            "the session with a running task went"
+        );
+        assert_eq!(table.len(), MAX_SESSIONS);
+        // The eleven that went are the eleven oldest idle ones.
+        for n in 0..11 {
+            assert!(!table.has(None, &format!("idle{n}")), "idle{n} survived");
+        }
+        assert!(table.has(None, "idle11"));
+    }
+
+    #[test]
+    fn a_finished_task_does_not_protect_its_session() {
+        // Only work still in flight is worth protecting; a finished task's
+        // result is the client's to collect, not a claim on the table.
+        let mut table = Table::new();
+        table.file(None, "done", Work::Finished);
+        for n in 0..MAX_SESSIONS {
+            table.file(None, &format!("idle{n}"), Work::None);
+        }
+
+        assert!(!table.has(None, "done"));
+        assert!(table.has(None, "idle0"));
+        assert_eq!(table.len(), MAX_SESSIONS);
+    }
+
+    #[test]
+    fn the_ceiling_holds_when_every_session_has_running_tasks() {
+        // Preference, not exemption: a table full of running work still has a
+        // ceiling, and the least recently used goes.
+        let mut table = Table::new();
+        for n in 0..=MAX_SESSIONS {
+            table.file(None, &format!("busy{n}"), Work::Running);
+        }
+
+        assert_eq!(table.len(), MAX_SESSIONS);
+        assert!(!table.has(None, "busy0"));
+        assert!(table.has(None, "busy1"));
+        assert!(table.has(None, &format!("busy{MAX_SESSIONS}")));
+    }
+
+    #[test]
+    fn a_newcomer_with_nothing_running_is_the_one_that_goes_from_a_busy_table() {
+        // Every other session has work in flight, so keeping this one would
+        // cost somebody theirs. It goes instead, and its id is not handed out:
+        // an id for a session that is already gone is a `404` waiting to
+        // happen.
+        let mut table = Table::new();
+        for n in 0..MAX_SESSIONS {
+            table.file(None, &format!("busy{n}"), Work::Running);
+        }
+
+        let kept = table.file(None, "newcomer", Work::None);
+
+        assert_eq!(kept, None);
+        assert!(!table.has(None, "newcomer"));
+        assert!(table.has(None, "busy0"));
+        assert_eq!(table.len(), MAX_SESSIONS);
+    }
+
+    #[test]
+    fn anonymous_sessions_have_no_per_identity_ceiling() {
+        // There is no identity to count by under plain `serve`.
+        let mut table = Table::new();
+        for n in 0..MAX_SESSIONS_PER_OWNER * 2 {
+            table.file(None, &format!("s{n}"), Work::None);
+        }
+        assert_eq!(table.len(), MAX_SESSIONS_PER_OWNER * 2);
+        assert!(table.has(None, "s0"));
+    }
+
+    #[test]
+    fn eviction_under_concurrent_use_does_not_deadlock() {
+        // Eviction is the one path that nests locks - table, session, task
+        // store - and request threads take a session's lock and then its
+        // store's (`worth_keeping`) on their own. Run both at once under
+        // eviction pressure, and fail on a deadline rather than hanging.
+        let sessions = Arc::new(Sessions::default());
+        let (done, finished) = std::sync::mpsc::channel();
+
+        let shared = Arc::new(Mutex::new(Session {
+            initialized: true,
+            tasks: Work::Running.store(),
+            ..Default::default()
+        }));
+
+        let mut workers = Vec::new();
+        for worker in 0..8 {
+            let (sessions, shared, done) =
+                (Arc::clone(&sessions), Arc::clone(&shared), done.clone());
+            workers.push(std::thread::spawn(move || {
+                let owner = format!("owner{}", worker % 4);
+                for n in 0..200 {
+                    let work = if n % 3 == 0 {
+                        Work::Running
+                    } else {
+                        Work::None
+                    };
+                    let state = Arc::new(Mutex::new(Session {
+                        initialized: true,
+                        tasks: work.store(),
+                        ..Default::default()
+                    }));
+                    sessions.check_in(Some(&owner), format!("{worker}-{n}"), state);
+                    // The same session re-checked in from every thread, the
+                    // way concurrent requests in one session do.
+                    sessions.check_in(Some(&owner), "shared".to_string(), Arc::clone(&shared));
+                    let _ = sessions.checkout(Some(&owner), Some("shared"));
+                }
+                let _ = done.send(());
+            }));
+        }
+        drop(done);
+
+        for _ in 0..8 {
+            finished
+                .recv_timeout(Duration::from_secs(30))
+                .expect("a worker deadlocked");
+        }
+        for worker in workers {
+            worker.join().expect("a worker panicked");
+        }
+
+        let table = sessions.table();
+        assert!(table.len() <= MAX_SESSIONS);
+        for owner in 0..4 {
+            let owner = format!("owner{owner}");
+            let held = table
+                .values()
+                .filter(|entry| entry.owner.as_deref() == Some(owner.as_str()))
+                .count();
+            assert!(held <= MAX_SESSIONS_PER_OWNER, "{owner} holds {held}");
+        }
     }
 }
 
@@ -2360,17 +2804,24 @@ mod http_server_tests {
     #[test]
     fn test_a_panic_outside_dispatch_does_not_kill_the_accept_loop() {
         // The outer guard's job: anything that unwinds through
-        // `process_request` - a setup closure, a context factory, a `schema()`
-        // implementation - used to terminate the listener thread.
+        // `process_request` - a context factory, a `schema()` implementation -
+        // used to terminate the listener thread.
+        //
+        // This was a panicking *setup closure* until setup moved to serve time
+        // (M4). That now unwinds out of `serve` before anything is bound - see
+        // `test_a_panicking_setup_unwinds_out_of_serve` - so the per-request
+        // panic is the context factory's, which still runs on every request.
         let addr = format!("127.0.0.1:{}", next_port());
 
         let server_addr = addr.clone();
         thread::spawn(move || {
-            let counter = Arc::new(AtomicI64::new(0));
             let _ = HttpServer::new(ServerConfig::default())
-                .with_tools(|_: &mut Server<TestContext>| panic!("setup exploded"))
-                .serve(&server_addr, move || TestContext {
-                    counter: counter.clone(),
+                .with_tools(|s: &mut Server<TestContext>| {
+                    s.add_tool(EchoTool)?;
+                    Ok(())
+                })
+                .serve(&server_addr, || -> TestContext {
+                    panic!("context factory exploded")
                 });
         });
         thread::sleep(Duration::from_millis(100));
@@ -2381,7 +2832,224 @@ mod http_server_tests {
         assert_eq!(parsed["error"]["code"], -32603);
 
         let (status, _, _) = http_post(&addr, "/mcp", PING).unwrap();
-        assert_eq!(status, 500, "the accept loop died with the setup closure");
+        assert_eq!(status, 500, "the accept loop died with the context factory");
+    }
+
+    //
+    // Setup runs once (M4)
+    //
+
+    /// A tool whose argument carries a `pattern`, so a compiled regex is part
+    /// of what every request has to find already built.
+    struct WordTool;
+    impl Tool<TestContext> for WordTool {
+        fn name(&self) -> &str {
+            "word"
+        }
+        fn description(&self) -> &str {
+            "Accepts one lowercase word"
+        }
+        fn schema(&self) -> Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": { "word": { "type": "string", "pattern": "^[a-z]+$" } },
+                "required": ["word"]
+            })
+        }
+        fn execute(
+            &self,
+            args: Value,
+            _ctx: &mut TestContext,
+            _env: &ToolEnv,
+        ) -> Result<CallToolResult> {
+            let word = args.get("word").and_then(|w| w.as_str()).unwrap_or("");
+            Ok(CallToolResult::text(format!("word: {word}")))
+        }
+    }
+
+    /// A server whose setup counts how many times it has been run.
+    fn spawn_counting_server(runs: Arc<AtomicI64>) -> String {
+        let addr = format!("127.0.0.1:{}", next_port());
+
+        let server_addr = addr.clone();
+        thread::spawn(move || {
+            let _ = HttpServer::new(ServerConfig::default())
+                .with_tools(move |s: &mut Server<TestContext>| {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    s.add_tool(EchoTool)?;
+                    s.add_tool(WordTool)?;
+                    s.add_tool(SlowTaskTool)?;
+                    s.enable_tasks(Default::default(), || TestContext {
+                        counter: Arc::new(AtomicI64::new(0)),
+                    });
+                    Ok(())
+                })
+                .serve(&server_addr, || TestContext {
+                    counter: Arc::new(AtomicI64::new(0)),
+                });
+        });
+
+        thread::sleep(Duration::from_millis(100));
+        addr
+    }
+
+    fn call(id: u64, tool: &str, arguments: &str) -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#
+        )
+    }
+
+    #[test]
+    fn test_setup_runs_once_however_many_requests_arrive() {
+        // M4. `process_request` ran the setup closure on every request, so
+        // every `POST` rebuilt every tool and recompiled every schema - and
+        // every `pattern` regex in it - before it could answer a `ping`.
+        let runs = Arc::new(AtomicI64::new(0));
+        let addr = spawn_counting_server(Arc::clone(&runs));
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "setup runs at serve time");
+
+        let mut session = SessionClient::new(&addr);
+        session.post(
+            r#"{"jsonrpc":"2.0","id":1,"method":"logging/setLevel","params":{"level":"error"}}"#,
+        );
+        for id in 2..6 {
+            let (status, _, body) = session.post(&call(id, "echo", r#"{"message":"hi"}"#));
+            assert_eq!(status, 200, "{body}");
+            assert!(body.contains("Echo: hi"), "{body}");
+        }
+        for _ in 0..3 {
+            let (status, _, _) = http_post(&addr, "/mcp", PING).unwrap();
+            assert_eq!(status, 200);
+        }
+        let (_, _, body) = http_post(
+            &addr,
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#,
+        )
+        .unwrap();
+        assert!(body.contains(r#""name":"word""#), "{body}");
+
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "setup ran again for a request"
+        );
+    }
+
+    #[test]
+    fn test_input_schemas_are_still_enforced_on_every_request() {
+        // The compiled schemas are shared now rather than rebuilt, so this is
+        // what proves they were carried at all: an argument the schema refuses
+        // is refused on the first request *and* on later ones, and one it
+        // accepts still runs the tool.
+        let addr = spawn_counting_server(Arc::new(AtomicI64::new(0)));
+
+        for round in 0..3 {
+            let (_, _, body) =
+                http_post(&addr, "/mcp", &call(1, "word", r#"{"word":"Shouting"}"#)).unwrap();
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["result"]["isError"], true, "round {round}: {body}");
+            assert!(body.contains("Invalid arguments"), "round {round}: {body}");
+
+            let (_, _, body) =
+                http_post(&addr, "/mcp", &call(2, "echo", r#"{"message":5}"#)).unwrap();
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["result"]["isError"], true, "round {round}: {body}");
+
+            let (_, _, body) =
+                http_post(&addr, "/mcp", &call(3, "word", r#"{"word":"quiet"}"#)).unwrap();
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            assert_ne!(parsed["result"]["isError"], true, "round {round}: {body}");
+            assert_eq!(
+                parsed["result"]["content"][0]["text"], "word: quiet",
+                "round {round}: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_one_sessions_tasks_span_its_requests_and_no_one_elses() {
+        // The blueprint hands every request a fresh store, the way running
+        // `enable_tasks` again did; `Session::restore` is what swaps the
+        // session's own back in. Two tasks made on two requests and both found
+        // on a third is that swap happening every time - a request that kept
+        // its fresh store would lose the first task.
+        let addr = spawn_counting_server(Arc::new(AtomicI64::new(0)));
+        let mut client = SessionClient::new(&addr);
+        let task =
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow","task":{}}}"#;
+
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let (_, _, body) = client.post(task);
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            ids.push(
+                parsed["result"]["task"]["taskId"]
+                    .as_str()
+                    .expect("a task id")
+                    .to_string(),
+            );
+        }
+        assert_ne!(ids[0], ids[1]);
+
+        let get = |id: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{{"taskId":"{id}"}}}}"#
+            )
+        };
+        for id in &ids {
+            let (_, _, body) = client.post(&get(id));
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["result"]["taskId"], id.as_str(), "{body}");
+        }
+
+        let mut stranger = SessionClient::new(&addr);
+        let (_, _, body) = stranger.post(&get(&ids[0]));
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["error"]["code"], -32602, "{body}");
+    }
+
+    #[test]
+    fn test_a_failing_setup_refuses_to_serve() {
+        // Setup runs at serve time, so its `Err` is `serve`'s - returned before
+        // the socket is bound, rather than answered to every request forever.
+        let addr = format!("127.0.0.1:{}", next_port());
+        let error = HttpServer::new(ServerConfig::default())
+            .with_tools(|_: &mut Server<TestContext>| {
+                Err(McpError::Internal("no tools for you".into()))
+            })
+            .serve(&addr, || TestContext {
+                counter: Arc::new(AtomicI64::new(0)),
+            })
+            .unwrap_err();
+
+        assert!(error.to_string().contains("no tools for you"), "{error}");
+        assert!(
+            TcpStream::connect(&addr).is_err(),
+            "it bound the socket anyway"
+        );
+    }
+
+    #[test]
+    fn test_a_panicking_setup_unwinds_out_of_serve() {
+        // The caller's own closure, on the caller's own thread, before any
+        // server exists: there is nothing to protect by containing it, and a
+        // listener answering `500` to everything is worse than not starting.
+        let addr = format!("127.0.0.1:{}", next_port());
+        let server_addr = addr.clone();
+        let outcome = std::panic::catch_unwind(move || {
+            HttpServer::new(ServerConfig::default())
+                .with_tools(|_: &mut Server<TestContext>| panic!("setup exploded"))
+                .serve(&server_addr, || TestContext {
+                    counter: Arc::new(AtomicI64::new(0)),
+                })
+        });
+
+        assert!(outcome.is_err(), "the panic was swallowed");
+        assert!(
+            TcpStream::connect(&addr).is_err(),
+            "it bound the socket anyway"
+        );
     }
 
     //
@@ -4338,6 +5006,58 @@ mod http_server_tests {
 
             // Nothing is listening: it refused before binding.
             assert!(TcpStream::connect(&addr).is_err());
+        }
+
+        #[test]
+        fn test_a_failing_setup_refuses_to_serve_with_auth() {
+            // `serve_with_auth` builds its blueprint at startup too, so a setup
+            // error is returned rather than answered to every request.
+            let addr = format!("127.0.0.1:{}", next_port());
+            let error = HttpServer::new(ServerConfig::default())
+                .with_tools(|_: &mut Server<AuthContext>| {
+                    Err(McpError::Internal("no tools for you".into()))
+                })
+                .serve_with_auth(&addr, bound_validator(), |claims| AuthContext {
+                    user_id: claims.user_id().to_string(),
+                })
+                .unwrap_err();
+
+            assert!(error.to_string().contains("no tools for you"), "{error}");
+            assert!(TcpStream::connect(&addr).is_err());
+        }
+
+        #[test]
+        fn test_one_tenant_opening_sessions_cannot_push_out_anothers() {
+            // M6 on the wire. The table is shared by every identity, and it
+            // used to be one LRU: alice opening one session more than the
+            // whole table holds evicted bob's, and his next request was `404`.
+            let addr = spawn_protected_server();
+            let alice = make_token("alice", "tenant-a");
+            let bob = make_token("bob", "tenant-b");
+            let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+
+            let (_, bobs) = http_post_in_session(&addr, init, Some(&bob), None);
+            let bobs = bobs.expect("an initialized session is worth an id");
+
+            let mut alices = Vec::new();
+            for _ in 0..=super::MAX_SESSIONS {
+                let (_, session) = http_post_in_session(&addr, init, Some(&alice), None);
+                alices.push(session.expect("alice's newest session is kept"));
+            }
+
+            let (body, _) = http_post_in_session(&addr, PING, Some(&bob), Some(&bobs));
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            assert!(
+                parsed["result"].is_object(),
+                "bob's session was evicted by alice's: {body}"
+            );
+
+            // Alice's own oldest went to make room for her newest.
+            let (body, _) = http_post_in_session(&addr, PING, Some(&alice), Some(&alices[0]));
+            assert!(body.contains("unknown or terminated session"), "{body}");
+            let newest = alices.last().unwrap();
+            let (body, _) = http_post_in_session(&addr, PING, Some(&alice), Some(newest));
+            assert!(body.contains(r#""result""#), "{body}");
         }
 
         #[test]
