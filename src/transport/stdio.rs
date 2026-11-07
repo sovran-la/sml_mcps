@@ -111,8 +111,7 @@ impl Read for Stdin {
         const STDIN: libc::c_int = 0;
 
         if let Some(deadline) = self.deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if !poll_readable(STDIN, remaining)? {
+            if !poll_readable(STDIN, deadline)? {
                 // Same shape a socket read timeout takes, which is what
                 // `LineReader` recognizes.
                 return Err(io::Error::from(io::ErrorKind::WouldBlock));
@@ -145,9 +144,28 @@ impl DeadlineRead for Stdin {
     }
 }
 
-/// Wait for `fd` to become readable, returning false if `timeout` runs out.
+/// Wait for `fd` to become readable, returning false if `deadline` passes
+/// first.
+///
+/// `true` means readable *now*, because the caller's next step is a `read`
+/// with no deadline of its own. So a signal interrupting the wait is waited
+/// through, against whatever is left of the budget, rather than reported as
+/// readable: that turned every interrupted poll into a read that blocked
+/// until the peer spoke.
 #[cfg(unix)]
-fn poll_readable(fd: libc::c_int, timeout: Duration) -> io::Result<bool> {
+fn poll_readable(fd: libc::c_int, deadline: Instant) -> io::Result<bool> {
+    loop {
+        match poll_once(fd, deadline.saturating_duration_since(Instant::now())) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            answer => return answer,
+        }
+    }
+}
+
+/// One `poll` of `fd` for up to `timeout`. An interrupted wait is an
+/// [`io::ErrorKind::Interrupted`] error, for [`poll_readable`] to retry.
+#[cfg(unix)]
+fn poll_once(fd: libc::c_int, timeout: Duration) -> io::Result<bool> {
     let mut pending = libc::pollfd {
         fd,
         events: libc::POLLIN,
@@ -156,7 +174,8 @@ fn poll_readable(fd: libc::c_int, timeout: Duration) -> io::Result<bool> {
 
     // `poll` takes whole milliseconds. Rounding a sub-millisecond remainder
     // down to 0 would spin; rounding up costs at most a millisecond of extra
-    // patience.
+    // patience. A budget that is already gone is a zero-timeout poll, which
+    // still reports a byte that is already there.
     let millis = timeout.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
     let millis = if millis == 0 && !timeout.is_zero() {
         1
@@ -165,115 +184,13 @@ fn poll_readable(fd: libc::c_int, timeout: Duration) -> io::Result<bool> {
     };
 
     // SAFETY: one initialized pollfd, and a length matching it.
-    let ready = unsafe { libc::poll(&mut pending, 1, millis) };
-    match ready {
+    match unsafe { libc::poll(&mut pending, 1, millis) } {
         // Timed out with nothing readable.
         0 => Ok(false),
         n if n > 0 => Ok(true),
-        _ => {
-            let e = io::Error::last_os_error();
-            // A signal interrupted the wait. Report readable so the caller
-            // retries; the deadline check will stop it if the budget is gone.
-            if e.kind() == io::ErrorKind::Interrupted {
-                Ok(true)
-            } else {
-                Err(e)
-            }
-        }
+        _ => Err(io::Error::last_os_error()),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::JsonRpcMessage;
-
-    #[test]
-    fn test_message_roundtrip() {
-        // Test that we can serialize and deserialize messages
-        let msg = JsonRpcMessage::request(1i64, "test/method", None);
-        let json = serde_json::to_string(&msg).unwrap();
-        let parsed: JsonRpcMessage = serde_json::from_str(&json).unwrap();
-        assert_eq!(msg, parsed);
-    }
-
-    #[test]
-    fn test_stdio_transport_new() {
-        let _transport = StdioTransport::new();
-        // Just verify it creates without panic
-    }
-
-    #[test]
-    fn test_stdio_transport_default() {
-        let _transport = StdioTransport::default();
-        // Verify Default trait works
-    }
-
-    #[test]
-    fn test_stdio_transport_close() {
-        let mut transport = StdioTransport::new();
-        // Close should succeed (it's a no-op for stdio)
-        assert!(transport.close().is_ok());
-    }
-
-    #[test]
-    fn test_read_timeout_is_supported_on_unix() {
-        let mut transport = StdioTransport::new();
-        assert_eq!(
-            transport
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .unwrap(),
-            cfg!(unix)
-        );
-        // Clearing it is always accepted.
-        assert_eq!(transport.set_read_timeout(None).unwrap(), cfg!(unix));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_poll_readable_times_out_on_an_idle_pipe() {
-        // A pipe with nothing written to it is never readable, so poll must
-        // report the timeout rather than block.
-        let mut fds = [0 as libc::c_int; 2];
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let (read_end, write_end) = (fds[0], fds[1]);
-
-        let started = Instant::now();
-        assert!(!poll_readable(read_end, Duration::from_millis(40)).unwrap());
-        assert!(started.elapsed() >= Duration::from_millis(30));
-        assert!(started.elapsed() < Duration::from_secs(2));
-
-        // And it reports readable once a byte lands.
-        assert_eq!(
-            unsafe { libc::write(write_end, b"x".as_ptr().cast(), 1) },
-            1
-        );
-        assert!(poll_readable(read_end, Duration::from_millis(500)).unwrap());
-
-        unsafe {
-            libc::close(read_end);
-            libc::close(write_end);
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_poll_readable_rounds_a_sub_millisecond_budget_up() {
-        // Truncating 500µs to 0ms would turn a wait into a busy spin.
-        let mut fds = [0 as libc::c_int; 2];
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-
-        assert!(!poll_readable(fds[0], Duration::from_micros(500)).unwrap());
-        // A genuinely zero budget still returns immediately.
-        assert!(!poll_readable(fds[0], Duration::ZERO).unwrap());
-
-        unsafe {
-            libc::close(fds[0]);
-            libc::close(fds[1]);
-        }
-    }
-
-    // Note: read() against real stdin can't be exercised here - the test
-    // harness owns it. Framing and deadline behaviour are covered by
-    // `transport::line`, which is the code both transports share.
-}
+mod tests;
