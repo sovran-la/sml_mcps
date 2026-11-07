@@ -19,24 +19,97 @@ use std::thread;
 /// Write end of the self-pipe used by the signal handler. -1 when inactive.
 static SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
+/// The byte the handler writes: a signal arrived, run the callback.
+const SIGNALLED: u8 = b'x';
+
+/// The byte [`SignalGuard::drop`] writes: stop watching, run nothing.
+///
+/// The watcher used to be stopped by closing the write end and waiting for
+/// EOF. A pipe only reaches EOF when *every* copy of its write end is closed,
+/// and every child the daemon had spawned held one - so a daemon that had
+/// ever shelled out could not finish exiting. A byte arrives no matter who
+/// else holds the pipe.
+const QUIT: u8 = b'q';
+
 /// Signal handler: writes a byte to the self-pipe so the signal watcher
 /// thread can trigger a clean shutdown. Only uses async-signal-safe ops.
 extern "C" fn shutdown_signal_handler(_sig: libc::c_int) {
     let fd = SIGNAL_WRITE_FD.load(Ordering::Relaxed);
     if fd >= 0 {
-        unsafe {
-            libc::write(fd, b"x" as *const u8 as *const libc::c_void, 1);
-        }
+        send(fd, SIGNALLED);
+    }
+}
+
+/// Write one byte to the pipe. Async-signal-safe.
+///
+/// The write end is non-blocking, so a pipe that is somehow full drops the
+/// byte instead of hanging a signal handler - and a full pipe already has a
+/// byte in it for the watcher to wake on.
+fn send(fd: i32, byte: u8) {
+    unsafe {
+        libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
     }
 }
 
 /// Create a pipe for signal delivery. Returns (read_fd, write_fd).
+///
+/// Both ends are close-on-exec: these are ours, and a process the daemon
+/// spawns has no business holding either. The write end is non-blocking, for
+/// the handler's sake (see [`send`]).
 fn create_signal_pipe() -> Result<(i32, i32)> {
     let mut fds = [0i32; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } == -1 {
+
+    // Atomically where the platform allows it, so a thread of the
+    // application's that spawns a process at the wrong moment cannot leak
+    // these into it between `pipe` and `fcntl`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let created = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let created = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if created == -1 {
         return Err(io::Error::last_os_error().into());
     }
-    Ok((fds[0], fds[1]))
+
+    let [read_fd, write_fd] = fds;
+    // Close-on-exec again on Linux is a no-op, and one code path is easier to
+    // trust than two.
+    let configured = set_fd_flag(read_fd, libc::F_GETFD, libc::F_SETFD, libc::FD_CLOEXEC)
+        .and_then(|()| set_fd_flag(write_fd, libc::F_GETFD, libc::F_SETFD, libc::FD_CLOEXEC))
+        .and_then(|()| set_fd_flag(write_fd, libc::F_GETFL, libc::F_SETFL, libc::O_NONBLOCK));
+    if let Err(e) = configured {
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+        return Err(e.into());
+    }
+
+    Ok((read_fd, write_fd))
+}
+
+/// Add `flag` to a descriptor's flags, read with `get` and written with `set`.
+fn set_fd_flag(fd: i32, get: libc::c_int, set: libc::c_int, flag: libc::c_int) -> io::Result<()> {
+    let current = unsafe { libc::fcntl(fd, get) };
+    if current == -1 || unsafe { libc::fcntl(fd, set, current | flag) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Block until the pipe says something, and say whether it was a signal.
+///
+/// `false` for [`QUIT`], for EOF, and for a read that failed outright: none
+/// of those is a request to shut down. An interrupted read is retried - it is
+/// not an answer at all.
+fn wait_for_signal(read_fd: i32) -> bool {
+    let mut byte = 0u8;
+    loop {
+        let n = unsafe { libc::read(read_fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
+        if n == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return n == 1 && byte == SIGNALLED;
+    }
 }
 
 /// Install SIGTERM/SIGINT handlers and spawn a watcher thread that runs
@@ -46,8 +119,8 @@ fn create_signal_pipe() -> Result<(i32, i32)> {
 /// constraints on it - the handler itself has already done the only
 /// async-signal-safe thing that happens here.
 ///
-/// On drop the returned guard puts the previous handlers back, closes the
-/// pipe, and joins the watcher - which the closed pipe is what ends.
+/// On drop the returned guard tells the watcher to stop, joins it, puts the
+/// previous handlers back, and closes the pipe.
 pub(crate) fn install_signal_handlers<F>(on_signal: F) -> Result<SignalGuard>
 where
     F: FnOnce() + Send + 'static,
@@ -71,17 +144,14 @@ where
         );
     }
 
+    // The read end stays open until the guard closes it, after the join, so
+    // that nothing written to the pipe in the meantime - by the guard, or by
+    // a handler - is ever written into a pipe with no reader, which raises
+    // SIGPIPE in a process that may not be ignoring it.
     let watcher = thread::Builder::new()
         .name("signal-watcher".into())
         .spawn(move || {
-            // Block until the signal handler writes, or the pipe closes.
-            let mut buf = [0u8; 1];
-            let n = unsafe { libc::read(sig_read, buf.as_mut_ptr() as *mut libc::c_void, 1) };
-            unsafe {
-                libc::close(sig_read);
-            }
-
-            if n > 0 {
+            if wait_for_signal(sig_read) {
                 on_signal();
             }
         });
@@ -94,9 +164,8 @@ where
             // the life of the process and every later signal writes into a
             // pipe with no reader. Undo the installation in reverse.
             restore_signal_handlers(prev_term, prev_int, sig_write);
-            // SAFETY: the watcher never started, so nothing else owns the read
-            // end - it is closed here rather than by the thread that would
-            // have been blocked on it.
+            // SAFETY: the watcher never started, so nothing else is reading
+            // the read end.
             unsafe {
                 libc::close(sig_read);
             }
@@ -109,6 +178,7 @@ where
     };
 
     Ok(SignalGuard {
+        read_fd: sig_read,
         write_fd: sig_write,
         prev_term,
         prev_int,
@@ -144,6 +214,7 @@ fn restore_signal_handlers(
 
 /// RAII guard that restores signal handlers and cleans up the pipe on drop.
 pub(crate) struct SignalGuard {
+    read_fd: i32,
     write_fd: i32,
     prev_term: libc::sighandler_t,
     prev_int: libc::sighandler_t,
@@ -152,165 +223,24 @@ pub(crate) struct SignalGuard {
 
 impl Drop for SignalGuard {
     fn drop(&mut self) {
-        // Closing the write end is also how the watcher is told to stop: if it
-        // is still blocked on `read`, it gets EOF and exits cleanly.
-        restore_signal_handlers(self.prev_term, self.prev_int, self.write_fd);
-
+        // Tell the watcher to stop with a byte, not by closing the pipe: a
+        // child the daemon spawned may hold a copy of the write end from
+        // before it was close-on-exec, or from a platform that could not make
+        // it so atomically, and EOF waits for every copy. A signal that
+        // landed first is still ahead of this byte and still runs the
+        // callback, which is what it would have done anyway.
+        send(self.write_fd, QUIT);
         if let Some(w) = self.watcher.take() {
             let _ = w.join();
+        }
+
+        restore_signal_handlers(self.prev_term, self.prev_int, self.write_fd);
+        // SAFETY: the watcher has been joined, so nothing is reading it.
+        unsafe {
+            libc::close(self.read_fd);
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::process::Command;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-    use std::time::{Duration, Instant};
-
-    /// Set in the copy of this test binary that [`alone`] starts, so the test
-    /// it names knows it is the only one running there.
-    const ALONE: &str = "SML_MCPS_SIGNAL_TEST_ALONE";
-
-    /// Run `body` as the only test in a fresh copy of this test binary.
-    ///
-    /// For the tests that assert on process-wide state. In the shared suite
-    /// every other thread is fair game to change it underneath them: the
-    /// daemon tests install handlers of their own and publish their own pipe,
-    /// and any test that opens a file can be handed a descriptor number one of
-    /// these has just closed, so "is it closed" stops meaning anything. A lock
-    /// would have to be taken by every test that opens a descriptor; a process
-    /// of their own needs nothing from anybody.
-    fn alone(test: &str, body: impl FnOnce()) {
-        if std::env::var_os(ALONE).is_some() {
-            return body();
-        }
-
-        let (_crate, module) = module_path!().split_once("::").unwrap();
-        let name = format!("{module}::{test}");
-        let out = Command::new(std::env::current_exe().unwrap())
-            .args([name.as_str(), "--exact", "--test-threads=1"])
-            .env(ALONE, "1")
-            .output()
-            .unwrap();
-
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        // A filter that matches nothing also exits zero, having tested nothing.
-        assert!(
-            out.status.success() && stdout.contains("test result: ok. 1 passed"),
-            "`{name}` did not pass on its own:\n{stdout}\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    #[test]
-    fn test_restoring_the_handlers_closes_the_pipe_it_published() {
-        alone(
-            "test_restoring_the_handlers_closes_the_pipe_it_published",
-            restoring_the_handlers_closes_the_pipe_it_published,
-        );
-    }
-
-    fn restoring_the_handlers_closes_the_pipe_it_published() {
-        // What the spawn-failure path leans on. Without it, a daemon whose
-        // watcher thread never started leaked both ends of the pipe and left
-        // the signal handler holding a descriptor nobody would ever read.
-        let (read_fd, write_fd) = create_signal_pipe().unwrap();
-        let published = SIGNAL_WRITE_FD.swap(write_fd, Ordering::SeqCst);
-
-        // `SIG_DFL` both ways: this process installs no other handler, and
-        // nothing here sends a signal.
-        restore_signal_handlers(libc::SIG_DFL, libc::SIG_DFL, write_fd);
-
-        assert_eq!(
-            SIGNAL_WRITE_FD.load(Ordering::SeqCst),
-            -1,
-            "the handler must not be left pointing at a closed pipe"
-        );
-        assert!(is_closed(write_fd), "the write end must not be left open");
-        assert!(
-            !is_closed(read_fd),
-            "the read end belongs to whoever is blocked on it, or to the \
-             spawn-failure path"
-        );
-
-        // Which is what that path then does with it.
-        unsafe { libc::close(read_fd) };
-        assert!(is_closed(read_fd));
-
-        SIGNAL_WRITE_FD.store(published, Ordering::SeqCst);
-    }
-
-    #[test]
-    fn test_a_signal_pipe_has_two_usable_ends() {
-        let (read_fd, write_fd) = create_signal_pipe().unwrap();
-
-        assert!(!is_closed(read_fd));
-        assert!(!is_closed(write_fd));
-        assert_ne!(read_fd, write_fd);
-
-        unsafe {
-            libc::close(read_fd);
-            libc::close(write_fd);
-        }
-    }
-
-    /// Whether `fd` is closed, asked the only way a process can ask.
-    fn is_closed(fd: i32) -> bool {
-        unsafe { libc::fcntl(fd, libc::F_GETFD) == -1 }
-    }
-
-    #[test]
-    fn test_a_byte_on_the_pipe_runs_the_callback() {
-        // The watcher's whole job, exercised without raising a real signal:
-        // this suite is threaded and process-wide signal state is not a thing
-        // one test gets to borrow. What the handler does is write that byte,
-        // and it is tested end to end against a live daemon in
-        // `tests/daemon_lifecycle.rs`.
-        let fired = Arc::new(AtomicBool::new(false));
-        let flag = fired.clone();
-
-        let guard = install_signal_handlers(move || flag.store(true, Ordering::SeqCst)).unwrap();
-
-        let written =
-            unsafe { libc::write(guard.write_fd, b"x" as *const u8 as *const libc::c_void, 1) };
-        assert_eq!(written, 1);
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !fired.load(Ordering::SeqCst) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(fired.load(Ordering::SeqCst), "the watcher never ran it");
-
-        drop(guard);
-    }
-
-    #[test]
-    fn test_dropping_the_guard_ends_the_watcher_without_running_the_callback() {
-        alone(
-            "test_dropping_the_guard_ends_the_watcher_without_running_the_callback",
-            dropping_the_guard_ends_the_watcher_without_running_the_callback,
-        );
-    }
-
-    fn dropping_the_guard_ends_the_watcher_without_running_the_callback() {
-        // A daemon that exited for its own reasons must not have its shutdown
-        // callback fired on the way out: `run` has already torn down by then,
-        // and waking listeners that are gone is at best noise.
-        let fired = Arc::new(AtomicBool::new(false));
-        let flag = fired.clone();
-
-        let guard = install_signal_handlers(move || flag.store(true, Ordering::SeqCst)).unwrap();
-        // Joins the watcher, so there is no window left for it to run in.
-        drop(guard);
-
-        assert!(!fired.load(Ordering::SeqCst));
-        assert_eq!(
-            SIGNAL_WRITE_FD.load(Ordering::SeqCst),
-            -1,
-            "and the handler is left pointing at nothing"
-        );
-    }
-}
+mod tests;
