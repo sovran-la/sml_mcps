@@ -54,7 +54,7 @@ pub mod bridge;
 
 /// Adds [`Server::serve_daemon`] and [`Server::serve_daemon_with`], which need
 /// no import - the module extends `Server`, and exports only the options the
-/// second of them takes.
+/// second of them takes and [`launch_mode`], the question it asks of `argv`.
 #[cfg(unix)]
 mod daemon;
 
@@ -78,7 +78,7 @@ pub use transport::{HttpServer, HttpTransport};
 pub use bridge::Bridge;
 
 #[cfg(unix)]
-pub use daemon::DaemonOptions;
+pub use daemon::{DaemonOptions, LaunchMode, launch_mode, launch_mode_from};
 
 #[cfg(unix)]
 pub use socket::user_socket_path;

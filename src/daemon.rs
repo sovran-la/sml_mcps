@@ -18,11 +18,15 @@
 //! another machine over TCP instead of the Unix socket on this one. See
 //! [`crate::remote`] for what that does and does not do.
 //!
+//! Which mode a command line selects is public as [`launch_mode`] and
+//! [`launch_mode_from`], for an application that has to know before it builds
+//! [`DaemonOptions`]. The dispatch asks through the same parser.
+//!
 //! Unix-only: gated behind `#[cfg(unix)]`, like [`UnixServer`] and [`Bridge`].
 
 use crate::bridge::Bridge;
 use crate::bridge::transform::ShimTransform;
-use crate::remote::{RemoteAddr, connect_from_args};
+use crate::remote::RemoteAddr;
 use crate::server::Server;
 use crate::socket::ensure_private_parent_dir;
 use crate::transport::{StdioTransport, Transport, UnixServer};
@@ -34,35 +38,12 @@ mod options;
 
 pub use options::DaemonOptions;
 
-/// Launch this binary as the detached daemon.
-const DAEMON_FLAG: &str = "--daemon";
+mod mode;
+#[cfg(test)]
+use mode::FOREGROUND_FLAG;
+use mode::{DAEMON_FLAG, Mode, SOCKET_FLAG, parse_mode};
 
-/// Launch this binary as a daemon that stays attached to the terminal.
-const FOREGROUND_FLAG: &str = "--foreground";
-
-/// Names the socket the daemon owns, so a binary that parses its own `argv`
-/// reaches the same path the shim that spawned it is waiting on.
-const SOCKET_FLAG: &str = "--socket";
-
-/// Launch this binary as a shim to a daemon on another machine.
-///
-/// Defined in [`crate::remote`] rather than here because the CLI harness
-/// writes and reads the same flag, and the harness is not Unix-only.
-const CONNECT_FLAG: &str = crate::remote::CONNECT_FLAG;
-
-/// Which of the four jobs this process was launched to do.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Mode {
-    /// Detach from the terminal and serve.
-    Daemon,
-    /// Serve without detaching.
-    Foreground,
-    /// Proxy stdio to a daemon, starting one if none is up.
-    Shim,
-    /// Proxy stdio to a daemon on another machine, over TCP. Never starts
-    /// one, and never looks at the socket path.
-    Remote(RemoteAddr),
-}
+pub use mode::{LaunchMode, launch_mode, launch_mode_from};
 
 impl<C: Send + Sync + 'static> Server<C> {
     /// Serve as a Unix-socket daemon, or as the shim in front of one, according
@@ -220,7 +201,7 @@ impl<C: Send + Sync + 'static> Server<C> {
     {
         // Decided before anything is touched: a remote shim has no business
         // with the socket path, not even creating its directory.
-        let mode = launch_mode(args)?;
+        let mode = parse_mode(args)?;
         if let Mode::Remote(addr) = &mode {
             return remote_shim(addr, StdioTransport::new());
         }
@@ -273,64 +254,6 @@ impl<C: Send + Sync + 'static> Server<C> {
             }
         }
     }
-}
-
-/// Which mode a command line asks for, or why it cannot be answered.
-///
-/// [`mode_from_args`] reads the three local flags; this reads `--connect` on
-/// top of it. The two disagreeing is an error rather than a precedence rule:
-/// `--connect` with `--daemon` is a command line that wants this process to
-/// be both the client of a remote daemon and a daemon of its own, and
-/// `--connect` with `--socket` names a socket it has promised not to touch.
-///
-/// The program name is skipped, as everywhere else.
-fn launch_mode<I>(args: I) -> Result<Mode>
-where
-    I: IntoIterator,
-    I::Item: AsRef<str>,
-{
-    let args: Vec<String> = args
-        .into_iter()
-        .map(|arg| arg.as_ref().to_string())
-        .collect();
-
-    let Some(addr) = connect_from_args(args.iter().skip(1)).map_err(McpError::InvalidParams)?
-    else {
-        return Ok(mode_from_args(&args));
-    };
-
-    let conflict = args.iter().skip(1).find_map(|arg| {
-        [DAEMON_FLAG, FOREGROUND_FLAG, SOCKET_FLAG]
-            .into_iter()
-            .find(|flag| arg == flag || arg.starts_with(&format!("{flag}=")))
-    });
-    if let Some(flag) = conflict {
-        return Err(McpError::InvalidParams(format!(
-            "`{CONNECT_FLAG}` cannot be combined with `{flag}`: a remote shim neither runs a \
-             daemon nor uses a local socket"
-        )));
-    }
-
-    Ok(Mode::Remote(addr))
-}
-
-/// Which of the local modes a command line asks for, first mode flag winning.
-///
-/// The program name is skipped: `argv[0]` is whatever the caller was invoked
-/// as, not something it was asked to do.
-fn mode_from_args<I>(args: I) -> Mode
-where
-    I: IntoIterator,
-    I::Item: AsRef<str>,
-{
-    for arg in args.into_iter().skip(1) {
-        match arg.as_ref() {
-            DAEMON_FLAG => return Mode::Daemon,
-            FOREGROUND_FLAG => return Mode::Foreground,
-            _ => {}
-        }
-    }
-    Mode::Shim
 }
 
 /// Proxy `client` to the daemon at `addr`, over TCP.
