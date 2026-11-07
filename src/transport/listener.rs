@@ -6,9 +6,11 @@
 //! connections arriving from anywhere: the daemon's own socket, a TCP port,
 //! or something the application accepted and wrapped itself.
 //!
-//! Adding one is [`UnixServer::listener`](crate::UnixServer::listener) or
-//! [`DaemonOptions::listener`](crate::DaemonOptions::listener). A daemon that
-//! adds none behaves exactly as it did.
+//! Adding one is [`UnixServer::listener`](crate::UnixServer::listener),
+//! [`DaemonOptions::listener`](crate::DaemonOptions::listener), or - for one
+//! that binds a port a shim must not -
+//! [`DaemonOptions::listener_with`](crate::DaemonOptions::listener_with). A
+//! daemon that adds none behaves exactly as it did.
 //!
 //! Unix-only, like the daemon it feeds.
 
@@ -159,7 +161,7 @@ impl Listener for UnixSocketListener {
 /// # fn main() -> sml_mcps::Result<()> {
 /// let options = DaemonOptions::new("/run/my-daemon/server.sock")
 ///     .idle_timeout(Duration::from_secs(300))
-///     .listener(TcpSocketListener::bind("127.0.0.1:7743")?);
+///     .listener_with(|| TcpSocketListener::bind("127.0.0.1:7743"));
 /// # let _ = options;
 /// # Ok(())
 /// # }

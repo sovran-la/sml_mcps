@@ -41,7 +41,11 @@
 //! Note that a shim relaunches the daemon with exactly `--daemon --socket
 //! <path>`: the extra arguments here are not forwarded, so a real daemon that
 //! listens in more than one place should read its configuration from a file or
-//! the environment rather than from a shim's command line.
+//! the environment rather than from a shim's command line. That is also why
+//! the listeners here go through
+//! [`DaemonOptions::listener_with`](sml_mcps::DaemonOptions::listener_with):
+//! configuration every mode can read is configuration the shim would act on,
+//! and a shim must not bind the port its daemon is serving.
 
 #[cfg(unix)]
 fn main() -> sml_mcps::Result<()> {
@@ -224,14 +228,22 @@ fn main() -> sml_mcps::Result<()> {
             move || jobs.load(Ordering::SeqCst) > 0
         });
 
+    // Both ports are bound with `listener_with`, so only the process that is
+    // going to serve on them binds them. This same binary is also the shim
+    // every MCP client launches, and a shim that bound 7743 on its way past
+    // would fail with "address in use" against the daemon already holding
+    // it. For `--daemon` the bind still happens before the fork, so a port
+    // that really is taken is reported here, on this terminal.
     if let Some(addr) = flag(&args, "--tcp") {
-        options = options.listener(TcpSocketListener::bind(&addr)?);
+        options = options.listener_with(move || TcpSocketListener::bind(&addr));
     }
 
     if let Some(addr) = flag(&args, "--wrapped") {
-        let listener = TcpListener::bind(&addr)?;
-        let addr = listener.local_addr()?;
-        options = options.listener(WrappedListener { listener, addr });
+        options = options.listener_with(move || {
+            let listener = TcpListener::bind(&addr)?;
+            let addr = listener.local_addr()?;
+            Ok(WrappedListener { listener, addr })
+        });
     }
 
     server.serve_daemon_with(options, move |conn_id| AppContext {

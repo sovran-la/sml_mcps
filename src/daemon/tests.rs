@@ -1,0 +1,873 @@
+//! Tests for the `argv` dispatch and the daemon it runs.
+
+use super::*;
+use crate::server::{PromptDef, Resource, ServerConfig, Tool, ToolEnv};
+use crate::tasks::TaskConfig;
+use crate::transport::{TcpSocketListener, UnixTransport};
+use crate::types::{
+    CallToolResult, Content, JsonRpcMessage, PromptArgument, PromptMessage, ResourceContent,
+    ResourceTemplate, Role, TaskSupport,
+};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::thread;
+use std::time::Instant;
+
+// ---- scaffolding -----------------------------------------------------
+
+/// Unique temp path per call, so tests never share a socket.
+fn temp_path(suffix: &str) -> PathBuf {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::SeqCst);
+    let pid = std::process::id();
+    std::env::temp_dir().join(format!("sml_mcps_daemon_{}_{}_{}", pid, n, suffix))
+}
+
+/// Per-connection context over a counter every connection shares.
+struct Ctx {
+    conn_id: String,
+    counter: Arc<AtomicI64>,
+}
+
+/// Bumps the shared counter - proof that connections reach one daemon.
+struct IncrementTool;
+impl Tool<Ctx> for IncrementTool {
+    fn name(&self) -> &str {
+        "increment"
+    }
+    fn description(&self) -> &str {
+        "Increment the shared counter"
+    }
+    fn schema(&self) -> Value {
+        serde_json::json!({ "type": "object", "properties": {} })
+    }
+    fn execute(&self, _a: Value, ctx: &mut Ctx, _e: &ToolEnv) -> Result<CallToolResult> {
+        let v = ctx.counter.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(CallToolResult::text(format!("{}", v)))
+    }
+}
+
+/// Reports this connection's id - proof that contexts are per-connection.
+struct WhoamiTool;
+impl Tool<Ctx> for WhoamiTool {
+    fn name(&self) -> &str {
+        "whoami"
+    }
+    fn description(&self) -> &str {
+        "Return this connection's id"
+    }
+    fn schema(&self) -> Value {
+        serde_json::json!({ "type": "object", "properties": {} })
+    }
+    fn execute(&self, _a: Value, ctx: &mut Ctx, _e: &ToolEnv) -> Result<CallToolResult> {
+        Ok(CallToolResult::text(ctx.conn_id.clone()))
+    }
+}
+
+/// A tool a client may ask to run as a task.
+struct TaskableTool;
+impl Tool<Ctx> for TaskableTool {
+    fn name(&self) -> &str {
+        "taskable"
+    }
+    fn description(&self) -> &str {
+        "A tool that can be called as a task"
+    }
+    fn schema(&self) -> Value {
+        serde_json::json!({ "type": "object", "properties": {} })
+    }
+    fn task_support(&self) -> TaskSupport {
+        TaskSupport::Optional
+    }
+    fn execute(&self, _a: Value, ctx: &mut Ctx, _e: &ToolEnv) -> Result<CallToolResult> {
+        let v = ctx.counter.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(CallToolResult::text(format!("{}", v)))
+    }
+}
+
+struct GreetPrompt;
+impl PromptDef for GreetPrompt {
+    fn name(&self) -> &str {
+        "greet"
+    }
+    fn description(&self) -> Option<&str> {
+        Some("Say hello")
+    }
+    fn arguments(&self) -> Vec<PromptArgument> {
+        Vec::new()
+    }
+    fn get_messages(&self, _args: &HashMap<String, String>) -> Result<Vec<PromptMessage>> {
+        Ok(vec![PromptMessage {
+            role: Role::User,
+            content: Content::text("hello"),
+        }])
+    }
+}
+
+struct NoteResource;
+impl Resource for NoteResource {
+    fn uri(&self) -> String {
+        "mem://note".to_string()
+    }
+    fn name(&self) -> String {
+        "note".to_string()
+    }
+    fn description(&self) -> String {
+        "A note".to_string()
+    }
+    fn mime_type(&self) -> String {
+        "text/plain".to_string()
+    }
+    fn content(&self) -> Vec<ResourceContent> {
+        vec![ResourceContent::text(self.uri(), "note body")]
+    }
+}
+
+fn config() -> ServerConfig {
+    ServerConfig {
+        name: "daemon-test".into(),
+        version: "1.0.0".into(),
+        ..Default::default()
+    }
+}
+
+/// A server with both tools registered, ready to be dispatched.
+fn server_with_tools() -> Server<Ctx> {
+    let mut server: Server<Ctx> = Server::new(config());
+    server.add_tool(IncrementTool).unwrap();
+    server.add_tool(WhoamiTool).unwrap();
+    server
+}
+
+/// Run `server` in foreground mode on `socket` and block until it accepts.
+///
+/// Readiness is this test's premise, not its subject, so it gets a generous
+/// deadline and a hard failure.
+fn start_foreground(
+    server: Server<Ctx>,
+    socket: &Path,
+    counter: Arc<AtomicI64>,
+) -> thread::JoinHandle<Result<()>> {
+    let socket_for_server = socket.to_path_buf();
+    let handle = thread::spawn(move || {
+        server.serve_daemon_from(
+            ["prog", FOREGROUND_FLAG],
+            DaemonOptions::new(socket_for_server).idle_timeout(Duration::from_secs(30)),
+            move |conn_id| Ctx {
+                conn_id: conn_id.to_string(),
+                counter: counter.clone(),
+            },
+        )
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if UnixStream::connect(socket).is_ok() {
+            return handle;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("daemon never started listening on {}", socket.display());
+}
+
+/// Send `initialize` and hand back the result payload.
+fn initialize(t: &mut UnixTransport, id: i64) -> Value {
+    let req = JsonRpcMessage::request(
+        id,
+        "initialize",
+        Some(serde_json::json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "1.0" }
+        })),
+    );
+    t.write(&req).unwrap();
+    read_result(t, "initialize")
+}
+
+/// Send any request and hand back the result payload.
+fn request(t: &mut UnixTransport, id: i64, method: &str, params: Option<Value>) -> Value {
+    t.write(&JsonRpcMessage::request(id, method, params))
+        .unwrap();
+    read_result(t, method)
+}
+
+/// Read until the answer arrives, and hand back its result payload.
+///
+/// Notifications are skipped rather than fatal: a task worker announces its
+/// own status changes, and one of those landing between a request and its
+/// response is the server working, not the server misbehaving.
+fn read_result(t: &mut UnixTransport, method: &str) -> Value {
+    loop {
+        match t.read().unwrap() {
+            JsonRpcMessage::Response(r) => {
+                return r.result.unwrap_or_else(|| {
+                    panic!("`{method}` failed: {:?}", r.error);
+                });
+            }
+            JsonRpcMessage::Notification(_) => continue,
+            other => panic!("expected a response to `{method}`, got {:?}", other),
+        }
+    }
+}
+
+/// Call a tool and hand back its first text content.
+fn call_tool(t: &mut UnixTransport, id: i64, name: &str) -> String {
+    let result = request(
+        t,
+        id,
+        "tools/call",
+        Some(serde_json::json!({ "name": name, "arguments": {} })),
+    );
+    result["content"][0]["text"]
+        .as_str()
+        .expect("text content")
+        .to_string()
+}
+
+// ---- socket directory ------------------------------------------------
+//
+// The helper itself, and the `0700` it creates directories with, are tested
+// in `crate::socket`. What belongs here is that `serve_daemon` calls it -
+// which the test below drives end to end.
+#[test]
+fn test_serve_daemon_creates_the_socket_directory_before_serving() {
+    // The whole path, not just the helper: a socket two directories down
+    // from anything that exists comes up and accepts.
+    let base = temp_path("dir");
+    let socket = base.join("run/server.sock");
+    let counter = Arc::new(AtomicI64::new(0));
+
+    let _daemon = start_foreground(server_with_tools(), &socket, counter);
+
+    assert!(socket.exists(), "the daemon should have bound its socket");
+
+    // And made the directory its own: a socket is only as private as what
+    // holds it, so a daemon that created a world-writable directory has
+    // published a path anyone can bind first.
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(socket.parent().unwrap())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o700, "{mode:o}");
+
+    let mut client = UnixTransport::connect(&socket).unwrap();
+    initialize(&mut client, 1);
+    assert_eq!(call_tool(&mut client, 2, "increment"), "1");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_a_socket_directory_that_cannot_be_made_is_reported_before_the_dispatch() {
+    // Which is what makes it reportable at all. `--daemon` double-forks
+    // first, and by the time the grandchild finds it cannot create the
+    // directory the original process has already printed a PID and exited
+    // zero - so the shell is told the daemon started. Doing it here, ahead
+    // of the mode dispatch, is what turns that into an error the caller's
+    // `main` returns.
+    //
+    // Driven through shim mode, the one dispatch that never reaches
+    // `UnixServer` and so cannot be covered by its copy of this step.
+    let blocker = temp_path("file");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    let socket = blocker.join("server.sock");
+
+    let outcome = server_with_tools().serve_daemon_from(
+        ["prog"],
+        DaemonOptions::new(&socket).idle_timeout(Duration::from_secs(1)),
+        move |conn_id| Ctx {
+            conn_id: conn_id.to_string(),
+            counter: Arc::new(AtomicI64::new(0)),
+        },
+    );
+
+    let Err(error) = outcome else {
+        panic!("a socket directory that cannot exist must not be dispatched on");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("failed to create socket directory"),
+        "{error}"
+    );
+
+    let _ = std::fs::remove_file(&blocker);
+}
+
+// ---- serving ---------------------------------------------------------
+
+#[test]
+fn test_registered_tools_reach_the_connection() {
+    // The registration transfer is the load-bearing part: `add_tool` took
+    // ownership, and the daemon builds a *different* server per connection.
+    let socket = temp_path("sock");
+    let counter = Arc::new(AtomicI64::new(0));
+    let _daemon = start_foreground(server_with_tools(), &socket, counter);
+
+    let mut client = UnixTransport::connect(&socket).unwrap();
+    initialize(&mut client, 1);
+
+    let result = request(&mut client, 2, "tools/list", None);
+    let mut names: Vec<&str> = result["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["increment", "whoami"]);
+
+    // And they run, with the schema that was compiled at registration.
+    assert_eq!(call_tool(&mut client, 3, "increment"), "1");
+    assert!(call_tool(&mut client, 4, "whoami").starts_with("conn-"));
+
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[test]
+fn test_every_connection_gets_the_tools_and_its_own_context() {
+    let socket = temp_path("sock");
+    let counter = Arc::new(AtomicI64::new(0));
+    let _daemon = start_foreground(server_with_tools(), &socket, counter);
+
+    let mut first = UnixTransport::connect(&socket).unwrap();
+    let mut second = UnixTransport::connect(&socket).unwrap();
+    initialize(&mut first, 1);
+    initialize(&mut second, 1);
+
+    // Distinct contexts...
+    let a = call_tool(&mut first, 2, "whoami");
+    let b = call_tool(&mut second, 2, "whoami");
+    assert_ne!(a, b);
+
+    // ...over one shared state, which is the entire reason for a daemon.
+    assert_eq!(call_tool(&mut first, 3, "increment"), "1");
+    assert_eq!(call_tool(&mut second, 3, "increment"), "2");
+    assert_eq!(call_tool(&mut first, 4, "increment"), "3");
+
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[test]
+fn test_resources_and_prompts_reach_the_connection_too() {
+    // Tools are the headline, but a server that quietly served none of its
+    // prompts would be worse than one that refused to start.
+    let socket = temp_path("sock");
+    let counter = Arc::new(AtomicI64::new(0));
+
+    let mut server: Server<Ctx> = Server::new(config());
+    server.add_tool(IncrementTool).unwrap();
+    server.add_resource(NoteResource).unwrap();
+    server
+        .add_resource_template(ResourceTemplate {
+            uri_template: "mem://notes/{id}".into(),
+            name: "note-by-id".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    server.add_prompt(GreetPrompt).unwrap();
+
+    let _daemon = start_foreground(server, &socket, counter);
+
+    let mut client = UnixTransport::connect(&socket).unwrap();
+    let init = initialize(&mut client, 1);
+    assert!(!init["capabilities"]["resources"].is_null());
+    assert!(!init["capabilities"]["prompts"].is_null());
+
+    let resources = request(&mut client, 2, "resources/list", None);
+    assert_eq!(resources["resources"][0]["uri"], "mem://note");
+
+    let templates = request(&mut client, 3, "resources/templates/list", None);
+    assert_eq!(
+        templates["resourceTemplates"][0]["uriTemplate"],
+        "mem://notes/{id}"
+    );
+
+    let prompts = request(&mut client, 4, "prompts/list", None);
+    assert_eq!(prompts["prompts"][0]["name"], "greet");
+
+    let greeting = request(
+        &mut client,
+        5,
+        "prompts/get",
+        Some(serde_json::json!({ "name": "greet" })),
+    );
+    assert_eq!(greeting["messages"][0]["content"]["text"], "hello");
+
+    // A second connection is served by a second server built from the same
+    // blueprint - the prompt has to be there too, not consumed by the first.
+    let mut other = UnixTransport::connect(&socket).unwrap();
+    initialize(&mut other, 1);
+    let prompts = request(&mut other, 2, "prompts/list", None);
+    assert_eq!(prompts["prompts"][0]["name"], "greet");
+
+    let _ = std::fs::remove_file(&socket);
+}
+
+/// A server whose one tool may be called as a task.
+fn tasked_server(counter: &Arc<AtomicI64>) -> Server<Ctx> {
+    let mut server: Server<Ctx> = Server::new(config());
+    server.add_tool(TaskableTool).unwrap();
+    let task_counter = counter.clone();
+    server.enable_tasks(TaskConfig::default(), move || Ctx {
+        conn_id: "task".to_string(),
+        counter: task_counter.clone(),
+    });
+    server
+}
+
+#[test]
+fn test_each_connection_gets_its_own_task_store() {
+    // `tasks/list` under `SingleRequestor` hands back every task in the
+    // store, so one store across connections would hand each client the
+    // others' work. The blueprint deliberately leaves the store behind and
+    // builds a new one per connection; this is that promise.
+    let socket = temp_path("sock");
+    let counter = Arc::new(AtomicI64::new(0));
+    let _daemon = start_foreground(tasked_server(&counter), &socket, counter.clone());
+
+    let mut first = UnixTransport::connect(&socket).unwrap();
+    let mut second = UnixTransport::connect(&socket).unwrap();
+    initialize(&mut first, 1);
+    initialize(&mut second, 1);
+
+    let created = request(
+        &mut first,
+        2,
+        "tools/call",
+        Some(serde_json::json!({ "name": "taskable", "arguments": {}, "task": {} })),
+    );
+    let task_id = created["task"]["taskId"]
+        .as_str()
+        .expect("a task-augmented call should create a task");
+
+    // The connection that made it can see it...
+    let mine = request(&mut first, 3, "tasks/list", None);
+    let listed: Vec<&str> = mine["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["taskId"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, [task_id]);
+
+    // ...and the connection next to it cannot.
+    let theirs = request(&mut second, 3, "tasks/list", None);
+    assert_eq!(
+        theirs["tasks"].as_array().unwrap().len(),
+        0,
+        "a second connection must not be shown the first's tasks"
+    );
+
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[test]
+fn test_an_enabled_task_runtime_reaches_the_connection() {
+    // `enable_tasks` is server state, not a registration, and dropping it
+    // would leave the daemon declining every task-augmented request.
+    let socket = temp_path("sock");
+    let counter = Arc::new(AtomicI64::new(0));
+
+    let mut server: Server<Ctx> = Server::new(config());
+    server.add_tool(IncrementTool).unwrap();
+    let task_counter = counter.clone();
+    server.enable_tasks(TaskConfig::default(), move || Ctx {
+        conn_id: "task".to_string(),
+        counter: task_counter.clone(),
+    });
+
+    let _daemon = start_foreground(server, &socket, counter);
+
+    let mut client = UnixTransport::connect(&socket).unwrap();
+    let init = initialize(&mut client, 1);
+    assert!(
+        !init["capabilities"]["tasks"].is_null(),
+        "the daemon should declare the task capability it was given"
+    );
+
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[test]
+fn test_a_server_with_nothing_registered_still_serves() {
+    let socket = temp_path("sock");
+    let counter = Arc::new(AtomicI64::new(0));
+    let _daemon = start_foreground(Server::new(config()), &socket, counter);
+
+    let mut client = UnixTransport::connect(&socket).unwrap();
+    let init = initialize(&mut client, 1);
+    assert_eq!(init["serverInfo"]["name"], "daemon-test");
+    assert!(init["capabilities"]["tools"].is_null());
+
+    let _ = std::fs::remove_file(&socket);
+}
+
+// ---- the shim --------------------------------------------------------
+
+#[test]
+fn test_the_shim_proxies_to_a_running_daemon() {
+    // `auto_start` takes its fast path here - the daemon is already up - so
+    // nothing is spawned and the test binary is never relaunched.
+    let socket = temp_path("sock");
+    let counter = Arc::new(AtomicI64::new(0));
+    let _daemon = start_foreground(server_with_tools(), &socket, counter);
+
+    let (shim_side, test_side) = UnixStream::pair().unwrap();
+    let socket_for_shim = socket.clone();
+    let shim_thread =
+        thread::spawn(move || shim(&socket_for_shim, UnixTransport::from_stream(shim_side)));
+
+    let mut client = UnixTransport::from_stream(test_side);
+    initialize(&mut client, 1);
+    assert_eq!(call_tool(&mut client, 2, "increment"), "1");
+    assert!(call_tool(&mut client, 3, "whoami").starts_with("conn-"));
+
+    // Client hangs up -> request pump half-closes upstream -> daemon EOFs ->
+    // the shim drains and returns.
+    drop(client);
+    shim_thread.join().unwrap().unwrap();
+
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[test]
+fn test_two_shims_share_one_daemon() {
+    // The point of the pattern: two MCP clients, two shims, one counter.
+    let socket = temp_path("sock");
+    let counter = Arc::new(AtomicI64::new(0));
+    let _daemon = start_foreground(server_with_tools(), &socket, counter);
+
+    let mut clients = Vec::new();
+    let mut shims = Vec::new();
+    for _ in 0..2 {
+        let (shim_side, test_side) = UnixStream::pair().unwrap();
+        let socket_for_shim = socket.clone();
+        shims.push(thread::spawn(move || {
+            shim(&socket_for_shim, UnixTransport::from_stream(shim_side))
+        }));
+        clients.push(UnixTransport::from_stream(test_side));
+    }
+
+    for client in clients.iter_mut() {
+        initialize(client, 1);
+    }
+
+    assert_eq!(call_tool(&mut clients[0], 2, "increment"), "1");
+    assert_eq!(call_tool(&mut clients[1], 2, "increment"), "2");
+    assert_ne!(
+        call_tool(&mut clients[0], 3, "whoami"),
+        call_tool(&mut clients[1], 3, "whoami"),
+        "one daemon, but still one connection each"
+    );
+
+    drop(clients);
+    for shim_thread in shims {
+        shim_thread.join().unwrap().unwrap();
+    }
+
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[test]
+fn test_the_shim_reports_a_daemon_it_cannot_start() {
+    // No daemon, and `current_exe` here is the test binary, which does not
+    // bind anything. The shim has to give up and say so rather than hang.
+    let socket = temp_path("sock");
+    let (shim_side, _test_side) = UnixStream::pair().unwrap();
+
+    // Deliberately not `serve_daemon_from`: that would relaunch the test
+    // binary. `auto_start`'s own spawn path is covered in bridge.rs; what
+    // matters here is that the failure surfaces.
+    let Err(err) = Bridge::auto_start(&socket, "/nonexistent/daemon-binary", &[DAEMON_FLAG]) else {
+        panic!("a daemon that cannot be spawned must be an error");
+    };
+    assert!(err.to_string().contains("failed to spawn daemon"), "{err}");
+
+    drop(shim_side);
+}
+
+// ---- the remote shim -------------------------------------------------
+
+/// Run `server` in foreground mode on `socket` *and* a loopback TCP port,
+/// and hand back that port once the daemon accepts.
+fn start_foreground_with_tcp(
+    server: Server<Ctx>,
+    socket: &Path,
+    counter: Arc<AtomicI64>,
+) -> (thread::JoinHandle<Result<()>>, u16) {
+    let listener = TcpSocketListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().port();
+
+    let socket_for_server = socket.to_path_buf();
+    let handle = thread::spawn(move || {
+        server.serve_daemon_from(
+            ["prog", FOREGROUND_FLAG],
+            DaemonOptions::new(socket_for_server)
+                .idle_timeout(Duration::from_secs(30))
+                .listener(listener),
+            move |conn_id| Ctx {
+                conn_id: conn_id.to_string(),
+                counter: counter.clone(),
+            },
+        )
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if UnixStream::connect(socket).is_ok() {
+            return (handle, port);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("daemon never started listening on {}", socket.display());
+}
+
+/// Drive the dispatch as a remote shim would be driven, but over a
+/// socketpair rather than the process's stdio.
+fn run_remote_shim(argv: Vec<String>) -> (UnixTransport, thread::JoinHandle<Result<()>>) {
+    let (shim_side, test_side) = UnixStream::pair().unwrap();
+    let handle = thread::spawn(move || {
+        // The same steps `serve_daemon_from` takes, with the client
+        // transport injected: `parse_mode`, then `remote_shim`. The
+        // dispatch on the real stdio is covered end to end in
+        // tests/remote_shim_e2e.rs.
+        match parse_mode(argv)? {
+            Mode::Remote(addr) => remote_shim(&addr, UnixTransport::from_stream(shim_side)),
+            other => panic!("expected remote mode, got {other:?}"),
+        }
+    });
+    (UnixTransport::from_stream(test_side), handle)
+}
+
+#[test]
+fn test_the_remote_shim_proxies_to_a_tcp_daemon() {
+    let socket = temp_path("sock");
+    let counter = Arc::new(AtomicI64::new(0));
+    let (_daemon, port) = start_foreground_with_tcp(server_with_tools(), &socket, counter);
+
+    let (mut client, shim_thread) = run_remote_shim(vec![
+        "prog".into(),
+        "--connect".into(),
+        format!("127.0.0.1:{port}"),
+    ]);
+
+    let init = initialize(&mut client, 1);
+    assert_eq!(init["serverInfo"]["name"], "daemon-test");
+    assert_eq!(call_tool(&mut client, 2, "increment"), "1");
+    assert!(call_tool(&mut client, 3, "whoami").starts_with("conn-"));
+
+    // Client hangs up -> the shim half-closes upstream -> daemon EOFs ->
+    // the shim drains and returns, same as over the Unix socket.
+    drop(client);
+    shim_thread.join().unwrap().unwrap();
+
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[test]
+fn test_the_remote_shim_resolves_a_hostname() {
+    // `localhost` rather than a literal: the real use is a MagicDNS name,
+    // and the shim must hand the name to the resolver rather than insist
+    // on an IP. Whether it resolves to `::1` first or `127.0.0.1` first
+    // is the box's business; the listener is on the latter and the shim
+    // has to get there either way.
+    let socket = temp_path("sock");
+    let counter = Arc::new(AtomicI64::new(0));
+    let (_daemon, port) = start_foreground_with_tcp(server_with_tools(), &socket, counter);
+
+    let (mut client, shim_thread) = run_remote_shim(vec![
+        "prog".into(),
+        "--connect".into(),
+        format!("localhost:{port}"),
+    ]);
+
+    initialize(&mut client, 1);
+    assert_eq!(call_tool(&mut client, 2, "increment"), "1");
+
+    drop(client);
+    shim_thread.join().unwrap().unwrap();
+
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[test]
+fn test_the_remote_shim_and_the_unix_shim_reach_the_same_daemon() {
+    // One daemon, both front doors, one counter.
+    let socket = temp_path("sock");
+    let counter = Arc::new(AtomicI64::new(0));
+    let (_daemon, port) = start_foreground_with_tcp(server_with_tools(), &socket, counter);
+
+    let (shim_side, test_side) = UnixStream::pair().unwrap();
+    let socket_for_shim = socket.clone();
+    let unix_shim =
+        thread::spawn(move || shim(&socket_for_shim, UnixTransport::from_stream(shim_side)));
+    let mut over_unix = UnixTransport::from_stream(test_side);
+
+    let (mut over_tcp, remote) = run_remote_shim(vec![
+        "prog".into(),
+        "--connect".into(),
+        format!("127.0.0.1:{port}"),
+    ]);
+
+    initialize(&mut over_unix, 1);
+    initialize(&mut over_tcp, 1);
+    assert_eq!(call_tool(&mut over_unix, 2, "increment"), "1");
+    assert_eq!(call_tool(&mut over_tcp, 2, "increment"), "2");
+    assert_ne!(
+        call_tool(&mut over_unix, 3, "whoami"),
+        call_tool(&mut over_tcp, 3, "whoami")
+    );
+
+    drop(over_unix);
+    drop(over_tcp);
+    unix_shim.join().unwrap().unwrap();
+    remote.join().unwrap().unwrap();
+
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[test]
+fn test_the_remote_shim_touches_nothing_local() {
+    // The socket path handed in is under a directory that does not exist.
+    // A Unix shim would create it (`ensure_private_parent_dir`), look for
+    // a socket, read a PID file, and spawn a daemon. A remote shim does
+    // none of that - which, driven through the real dispatch, means the
+    // directory must still not exist afterwards.
+    let base = temp_path("untouched");
+    let socket = base.join("run/server.sock");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acceptor = thread::spawn(move || {
+        // Accept and hang up, so the shim's proxy loop ends by itself.
+        let (stream, _) = listener.accept().unwrap();
+        drop(stream);
+    });
+
+    // Through `serve_daemon_from` itself, because the point is what the
+    // dispatch does *before* it reaches the shim. `StdioTransport` reads
+    // the test process's stdin, which is fine: the upstream hangs up
+    // first, the response pump returns, and the request pump is detached.
+    let outcome = server_with_tools().serve_daemon_from(
+        vec![
+            "prog".into(),
+            "--connect".into(),
+            format!("127.0.0.1:{port}"),
+        ],
+        DaemonOptions::new(&socket).idle_timeout(Duration::from_secs(1)),
+        move |conn_id| Ctx {
+            conn_id: conn_id.to_string(),
+            counter: Arc::new(AtomicI64::new(0)),
+        },
+    );
+    acceptor.join().unwrap();
+    assert!(outcome.is_ok(), "{outcome:?}");
+
+    assert!(
+        !base.exists(),
+        "a remote shim must not create the socket directory: {}",
+        base.display()
+    );
+    assert!(!socket.exists());
+    assert!(!crate::transport::pid_path_for(&socket).exists());
+}
+
+#[test]
+fn test_the_remote_shim_reports_a_daemon_it_cannot_reach() {
+    // Bind, learn the port, drop the listener: an address nothing answers
+    // on. The shim must fail at once, naming the address, and spawn
+    // nothing - there is no `current_exe` relaunch on this path.
+    let addr = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().to_string()
+    };
+    let base = temp_path("unreachable");
+    let socket = base.join("server.sock");
+
+    let started = Instant::now();
+    let outcome = server_with_tools().serve_daemon_from(
+        vec!["prog".into(), "--connect".into(), addr.clone()],
+        DaemonOptions::new(&socket),
+        move |conn_id| Ctx {
+            conn_id: conn_id.to_string(),
+            counter: Arc::new(AtomicI64::new(0)),
+        },
+    );
+
+    let Err(err) = outcome else {
+        panic!("a daemon that cannot be reached must be an error");
+    };
+    let text = err.to_string();
+    assert!(text.contains("cannot connect to"), "{text}");
+    assert!(text.contains(&addr), "the address must be named: {text}");
+    // A refusal, not a wait: no retry loop, no respawn wait.
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!base.exists(), "nothing local may be touched on the way");
+}
+
+#[test]
+fn test_the_remote_shim_reports_a_name_that_does_not_resolve() {
+    let outcome = server_with_tools().serve_daemon_from(
+        ["prog", "--connect", "no-such-host.invalid:7211"],
+        DaemonOptions::new(temp_path("unused.sock")),
+        move |conn_id| Ctx {
+            conn_id: conn_id.to_string(),
+            counter: Arc::new(AtomicI64::new(0)),
+        },
+    );
+
+    let Err(err) = outcome else {
+        panic!("a name that does not resolve must be an error, not a panic");
+    };
+    assert!(
+        err.to_string()
+            .contains("cannot connect to no-such-host.invalid:7211"),
+        "{err}"
+    );
+}
+
+#[test]
+fn test_a_contradictory_command_line_is_refused_before_anything_is_touched() {
+    let base = temp_path("contradiction");
+    let socket = base.join("server.sock");
+
+    let outcome = server_with_tools().serve_daemon_from(
+        ["prog", "--connect", "h:1", "--daemon"],
+        DaemonOptions::new(&socket),
+        move |conn_id| Ctx {
+            conn_id: conn_id.to_string(),
+            counter: Arc::new(AtomicI64::new(0)),
+        },
+    );
+
+    let Err(err) = outcome else {
+        panic!("`--connect --daemon` must be refused");
+    };
+    assert!(matches!(err, McpError::InvalidParams(_)), "{err:?}");
+    assert!(!base.exists(), "the socket directory must not be created");
+}
+
+#[test]
+fn test_a_non_utf8_path_is_refused_rather_than_mangled() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/sml_\xff_mcps.sock"));
+    let err = utf8(&path, "the socket path").unwrap_err();
+    assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+
+    // And the UTF-8 case passes straight through.
+    assert_eq!(
+        utf8(Path::new("/tmp/ok.sock"), "the socket path").unwrap(),
+        "/tmp/ok.sock"
+    );
+}
+
+mod listener_with;

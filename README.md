@@ -214,11 +214,40 @@ use std::time::Duration;
 server.serve_daemon_with(
     DaemonOptions::new(user_socket_path("my-daemon", "server.sock"))
         .idle_timeout(Duration::from_secs(300))
-        .listener(TcpSocketListener::bind("127.0.0.1:7743")?)
+        .listener_with(|| TcpSocketListener::bind("127.0.0.1:7743"))
         .busy_check(move || jobs.any_running()),
     move |conn_id| AppContext::new(conn_id),
 )
 ```
+
+**Use `listener_with` for anything that binds a port.** The options are built
+before `serve_daemon_with` reads `argv`, and this binary is also the shim every
+MCP client launches - so a listener handed to `.listener(...)` has already been
+bound by the time the dispatch finds out it is a shim. While a daemon is up and
+holding that port, the shim's bind is `EADDRINUSE` and the client sees a dead
+server. `.listener_with(|| ...)` takes the bind as a closure instead, and calls
+it only in the process that is going to serve:
+
+| mode | `.listener(l)` | `.listener_with(f)` |
+|---|---|---|
+| `--daemon` | bound by the caller, before the fork | `f` called before the fork |
+| `--foreground` | bound by the caller | `f` called |
+| shim (no mode flag) | **bound, and never used** | `f` never called |
+| `--connect` | **bound, and never used** | `f` never called |
+
+For `--daemon` the closure still runs before the process forks, so a port that
+is really taken is reported on the terminal that ran the command, with a
+non-zero exit, and no socket or PID file is created. Listeners are bound and
+served in the order they were added, however each was given; the first bind
+that fails is the error `serve_daemon_with` returns. `.listener(...)` is still
+there, and still right for a listener that costs nothing to make and drop, or a
+daemon no shim ever fronts.
+
+If the application needs the answer for something else - a lock, a database
+only the daemon may open - `sml_mcps::launch_mode()` returns the
+`LaunchMode` (`Daemon`, `Foreground`, `Shim`, `Remote(addr)`) the dispatch is
+about to act on, from the same parser; `launch_mode_from(args)` takes the
+command line explicitly.
 
 Every listener shares one connection ceiling, one idle clock, and the same
 per-connection `Server` — the only thing that differs is where the bytes came
@@ -390,7 +419,7 @@ shim that dials that listener instead of looking for a Unix socket:
 
 ```text
 # On the box with the hardware - a daemon that also listens on its Tailscale IP:
-my-mcp --daemon        # with .listener(TcpSocketListener::bind("100.72.37.20:7211")?)
+my-mcp --daemon        # with .listener_with(|| TcpSocketListener::bind("100.72.37.20:7211"))
 
 # On the laptop - what the MCP client launches:
 my-mcp --connect jetson-memory:7211
