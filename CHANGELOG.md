@@ -3,6 +3,73 @@
 Before 1.0, versioning is `0.BREAKING.FEATUREORFIX`. Compatible additions
 and fixes increment the last component; breaking changes increment the middle.
 
+## 0.7.4
+
+Fixes from the 2026-11-06 snapshot review (`docs/reviews/2026-11-06-main-snapshot.md`),
+one commit per finding ID.
+
+### Daemon lifecycle
+
+- **C1** - The signal self-pipe is now close-on-exec, and the guard stops its
+  watcher with a byte rather than waiting for EOF. A daemon that had spawned a
+  child process could not idle-exit: the child held a copy of the pipe, the
+  watcher never saw EOF, and the daemon hung with its socket already unlinked
+  and its `.lock` still held. `tests/idle_exit_with_children.rs` reproduces it.
+- **M2** - `serve_daemon` and `serve_daemon_with` document that they fork, and
+  on Linux refuse to fork a process that already has more than one thread.
+  Other platforms are unchecked and say so.
+- **M7** - The idle watcher decides "idle" and raises the shutdown flag under
+  one hold of the lock, so a connection cannot be admitted between the two and
+  then have the daemon exit underneath it.
+- **M9** - A stdio read with a deadline no longer turns into an unbounded read
+  when `poll` is interrupted by a signal.
+- **N3** - The PID file is `fsync`ed before the rename that publishes it.
+- **N6** - After the first SIGTERM/SIGINT, both dispositions return to
+  `SIG_DFL`, so a second signal terminates a daemon stuck in shutdown.
+- **N9** - Doc: the PID printed by `--daemon` is the intermediate child's; the
+  daemon's is in the PID file.
+
+### Daemon API
+
+- **M1** - Add `DaemonOptions::listener_with(|| TcpSocketListener::bind(..))`.
+  The closure runs only in the process that will serve, after the mode is
+  decided and before the fork, so a shim no longer binds the daemon's port on
+  its way past. `DaemonOptions::listener` still binds eagerly, in every mode,
+  and its doc says so. Also add `LaunchMode`, `launch_mode()` and
+  `launch_mode_from()` so an application can gate its own setup on the same
+  decision the dispatch makes. `examples/multi_listener.rs` and the README use
+  the new form.
+
+### Tasks
+
+- **M3** - A running task never expires. The TTL is a retention duration
+  counted from the terminal transition (`finish` or `cancel`), not from
+  creation. Before, a tool call longer than its TTL (5 minutes by default) was
+  swept mid-run and its result lost. `finish()` now refuses a non-terminal
+  status, and `max_records` eviction takes the record that finished longest
+  ago. A tool that never returns now holds its concurrency slot until cancelled.
+
+### HTTP
+
+- **M4** - `HttpServer` runs the `with_tools` setup once at serve time and
+  applies the result to each request, instead of rebuilding the server and
+  recompiling every tool's JSON Schema per request. A setup error now fails
+  `serve` at startup.
+- **M5** - A request body the handler never read is discarded through a fixed
+  buffer rather than accumulated. A `401`/`403`/`404` could previously cost up
+  to `max_message_bytes` of allocation per connection.
+- **M6** - Sessions are capped per identity (`MAX_SESSIONS_PER_OWNER = 32`)
+  as well as globally, and eviction takes the least-recently-used session with
+  no running tasks first.
+
+### Known, not fixed in this release
+
+- `rust-version = "1.85"` is not true for `--features auth`: `jsonwebtoken`
+  pulls `time` 0.3.55, which needs 1.88. Every other feature set builds and
+  passes on 1.85.
+- HTTP tests bind fixed ports from 13000 and ignore a failed bind; two test
+  processes at once can collide.
+
 ## 0.7.3
 
 - Add `DaemonOptions::shim_transform`: a rewrite the `serve_daemon_with` shim
