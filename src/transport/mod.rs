@@ -18,6 +18,9 @@ mod http1;
 #[cfg(unix)]
 pub(crate) mod daemon_state;
 
+#[cfg(all(test, unix))]
+mod alone;
+
 #[cfg(unix)]
 mod daemonize;
 

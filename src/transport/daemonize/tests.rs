@@ -31,7 +31,6 @@ fn test_a_second_thread_is_refused_by_count_and_with_the_remedy() {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use std::process::Command;
     use std::sync::mpsc;
     use std::thread;
 
@@ -68,31 +67,16 @@ mod linux {
         assert!(err.contains("refusing to daemonize"), "{err}");
     }
 
-    /// Set in the copy of this binary that the test below runs its body in.
-    const CHILD: &str = "SML_MCPS_DAEMONIZE_TEST_CHILD";
-
     #[test]
     fn test_serve_daemon_refuses_a_threaded_caller_before_forking() {
         // In a process of its own, because the failure this guards against is
         // a fork: one that went ahead would `_exit(0)` the process the test is
         // running in, and a test binary that exits zero midway reports nothing
-        // at all - which the parent below does not mistake for a pass.
-        if std::env::var_os(CHILD).is_some() {
-            return serve_daemon_refuses_a_threaded_caller();
-        }
-
-        let name = "transport::daemonize::tests::linux::\
-                    test_serve_daemon_refuses_a_threaded_caller_before_forking";
-        let out = Command::new(std::env::current_exe().unwrap())
-            .args([name, "--exact", "--test-threads=1"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("test result: ok. 1 passed"),
-            "`{name}` did not pass on its own:\n{stdout}\n{}",
-            String::from_utf8_lossy(&out.stderr)
+        // at all - which `alone` does not mistake for a pass.
+        crate::transport::alone::alone(
+            module_path!(),
+            "test_serve_daemon_refuses_a_threaded_caller_before_forking",
+            serve_daemon_refuses_a_threaded_caller,
         );
     }
 
