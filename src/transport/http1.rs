@@ -418,7 +418,7 @@ impl Body<'_> {
         let Framing::Length(declared) = self.framing else {
             return;
         };
-        // The only thing between `read_exactly` and an unbounded read of a
+        // The only thing between `discard_exactly` and an unbounded read of a
         // length the *peer* chose. The main path is covered upstream - `read`
         // refuses an over-limit length before this can be reached - but a
         // request rejected before the handler read anything arrives here with
@@ -427,9 +427,12 @@ impl Body<'_> {
             return;
         }
 
+        // Discarded, not read: these bytes are dropped the moment they
+        // arrive, so nothing here may be sized by how many the peer said were
+        // coming. Buffering them first cost up to `max_body_bytes` per
+        // connection for every request a handler declined.
         self.started = true;
-        let mut sink = Vec::new();
-        if read_exactly(self.io, declared, &mut sink, self.deadline).is_ok() {
+        if discard_exactly(self.io, declared, self.deadline).is_ok() {
             self.finished = true;
         }
     }
@@ -1182,6 +1185,38 @@ fn read_exactly(
     into: &mut Vec<u8>,
     deadline: Deadline,
 ) -> std::result::Result<(), BodyError> {
+    pass_exactly(io, count, deadline, |bytes| into.extend_from_slice(bytes))
+}
+
+/// Consume exactly `count` bytes and keep none of them.
+///
+/// For a body nobody asked for. [`read_exactly`] into a buffer that is then
+/// dropped costs a buffer the size the *peer* declared - up to
+/// [`Limits::max_body_bytes`] per connection, for bytes thrown away a line
+/// later. This passes them through the reader's own fixed [`READ_BUFFER`]
+/// instead, so discarding 8 MiB costs what discarding 8 bytes does.
+///
+/// Same deadline, same errors, as [`read_exactly`].
+fn discard_exactly(
+    io: &mut BufReader<Box<dyn Socket>>,
+    count: usize,
+    deadline: Deadline,
+) -> std::result::Result<(), BodyError> {
+    pass_exactly(io, count, deadline, |_| {})
+}
+
+/// Hand exactly `count` bytes to `sink` as they arrive, a reader's buffer at a
+/// time.
+///
+/// The one loop behind [`read_exactly`] and [`discard_exactly`], so keeping a
+/// body and dropping one cannot disagree about deadlines or about where it
+/// ends.
+fn pass_exactly(
+    io: &mut BufReader<Box<dyn Socket>>,
+    count: usize,
+    deadline: Deadline,
+    mut sink: impl FnMut(&[u8]),
+) -> std::result::Result<(), BodyError> {
     let mut outstanding = count;
 
     while outstanding > 0 {
@@ -1203,7 +1238,7 @@ fn read_exactly(
         }
 
         let take = available.len().min(outstanding);
-        into.extend_from_slice(&available[..take]);
+        sink(&available[..take]);
         io.consume(take);
         outstanding -= take;
     }
@@ -2160,7 +2195,7 @@ mod tests {
         // refuses an over-limit length and sets `started`, so the drain returns
         // at its first line - but a request rejected *before* the handler read
         // anything arrives here with `started == false`, and then this `if` is
-        // the only thing between `read_exactly` and a read of a length the peer
+        // the only thing between `discard_exactly` and a read of a length the peer
         // chose. That is the `EqualReader` shape this module exists because of,
         // re-created in our own code.
         //
@@ -3022,5 +3057,245 @@ mod tests {
         assert!(has_token("close", "close"));
         assert!(!has_token("keep-alive", "close"));
         assert!(!has_token("closely", "close"));
+    }
+
+    //
+    // What draining an unread body costs
+    //
+
+    /// The system allocator, plus a note of the largest single allocation each
+    /// thread makes while it is watching.
+    ///
+    /// Why an allocator rather than a socket wrapper: the thing under test is a
+    /// `Vec` inside `drain_if_cheap`, and nothing a socket sees - how many bytes
+    /// were read, in what sizes - says whether they were *kept*. Only the
+    /// allocator sees that. It is per-thread so the rest of this test binary,
+    /// running in parallel on other threads, cannot move the number; and
+    /// `serve_connection` runs on the test's own thread, so everything it
+    /// allocates is counted.
+    ///
+    /// Largest single allocation rather than bytes live: a `Vec` that
+    /// accumulates a body reallocates to at least the body's size on its way
+    /// there, so the peak request is the signature of buffering, and it does
+    /// not depend on when anything was freed.
+    struct Watched;
+
+    thread_local! {
+        static WATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static LARGEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn note(size: usize) {
+        // `try_with`: an allocation during thread teardown must not panic
+        // inside the allocator.
+        let _ = WATCHING.try_with(|watching| {
+            if watching.get() {
+                let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(size)));
+            }
+        });
+    }
+
+    // SAFETY: every method forwards to `System` unchanged; `note` only touches
+    // const-initialised thread-locals with no destructor, so it never allocates.
+    unsafe impl std::alloc::GlobalAlloc for Watched {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            note(layout.size());
+            // SAFETY: the caller's contract, passed through.
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+            note(layout.size());
+            // SAFETY: as above.
+            unsafe { std::alloc::System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(
+            &self,
+            ptr: *mut u8,
+            layout: std::alloc::Layout,
+            new_size: usize,
+        ) -> *mut u8 {
+            note(new_size);
+            // SAFETY: as above.
+            unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            // SAFETY: as above.
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Watched = Watched;
+
+    /// Run `work`, and say the largest single allocation this thread made in it.
+    fn largest_allocation_in(work: impl FnOnce()) -> usize {
+        LARGEST.with(|largest| largest.set(0));
+        WATCHING.with(|watching| watching.set(true));
+        work();
+        WATCHING.with(|watching| watching.set(false));
+        LARGEST.with(|largest| largest.get())
+    }
+
+    #[test]
+    fn an_unread_body_is_discarded_without_being_buffered() {
+        // M5. Every `401`/`403`/`404` declines to read the body, and
+        // `drain_if_cheap` then consumed it so the connection could carry the
+        // next request - by reading it into a `Vec`. That is a buffer as big as
+        // the peer declared (up to `max_body_bytes`, 8 MiB), per connection,
+        // for bytes that are dropped on the next line: an unauthenticated peer
+        // chose how much this process held.
+        //
+        // A 1 MiB body the handler never reads, then a second request on the
+        // same connection. The drain must still happen - the second request is
+        // the proof - and nothing it allocates may scale with the declared
+        // length.
+        const DECLARED: usize = 1024 * 1024;
+        let mut wire =
+            format!("POST /nope HTTP/1.1\r\nHost: x\r\nContent-Length: {DECLARED}\r\n\r\n")
+                .into_bytes();
+        wire.resize(wire.len() + DECLARED, b'x');
+        wire.extend_from_slice(&post("second"));
+
+        let outgoing = Arc::new(Mutex::new(Vec::new()));
+        let socket: Box<dyn Socket> = Box::new(Fake {
+            incoming: std::io::Cursor::new(wire),
+            outgoing: Arc::clone(&outgoing),
+        });
+        let handle = |request: &mut Request| {
+            if request.target() == "/nope" {
+                Response::new(404).with_body("text/plain", b"no\n".to_vec())
+            } else {
+                echo_body(1024)(request)
+            }
+        };
+
+        let largest = largest_allocation_in(|| {
+            serve_connection(socket, &Limits::default(), &handle);
+        });
+
+        let written = outgoing.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let answer = String::from_utf8_lossy(&written).into_owned();
+        assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
+        let (first, _) = answer.split_once("no\n").expect("the 404's body");
+        assert!(
+            !first.contains("Connection: close"),
+            "the drained connection was not kept: {answer}"
+        );
+        assert!(
+            answer.contains("HTTP/1.1 200 OK"),
+            "the second request on the connection was not answered: {answer}"
+        );
+        assert!(answer.ends_with("second"), "{answer}");
+
+        // `READ_BUFFER` and a head are what a connection legitimately costs.
+        // A sixteenth of the declared length is far above either and far
+        // below what buffering the body allocates.
+        assert!(
+            largest < DECLARED / 16,
+            "discarding a {DECLARED}-byte body allocated {largest} bytes at once"
+        );
+    }
+
+    #[test]
+    fn an_unread_body_that_ends_early_closes_the_connection() {
+        // The drain's `Incomplete`: the peer hung up short of what it declared.
+        // The answer still goes out, and the connection is not reused, because
+        // it is no longer framed anywhere.
+        let wire = b"POST /nope HTTP/1.1\r\nHost: x\r\nContent-Length: 64\r\n\r\nshort";
+        let answer = drive(wire, Limits::default(), |_: &mut Request| {
+            Response::new(404).with_body("text/plain", b"no\n".to_vec())
+        });
+
+        assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
+        assert!(answer.contains("Connection: close"), "{answer}");
+    }
+
+    #[test]
+    fn an_unread_body_dribbled_past_the_deadline_is_cut_off() {
+        // The drain spends the request's budget like a read does: checked
+        // between reads, so a peer delivering the body a byte at a time cannot
+        // hold the connection past it. 64 bytes at 20 ms is 1.3 s of peer; the
+        // budget is 60 ms.
+        let mut wire = b"POST /nope HTTP/1.1\r\nHost: x\r\nContent-Length: 64\r\n\r\n".to_vec();
+        let head = wire.len();
+        wire.extend_from_slice(&[b'x'; 64]);
+        wire.extend_from_slice(&post("second"));
+
+        let (answer, took) = drive_trickled(
+            &wire,
+            head,
+            1,
+            Duration::from_millis(20),
+            slow_limits(),
+            |_: &mut Request| Response::new(404).with_body("text/plain", b"no\n".to_vec()),
+        );
+
+        assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
+        assert!(answer.contains("Connection: close"), "{answer}");
+        assert_eq!(answer.matches("HTTP/1.1 ").count(), 1, "{answer}");
+        assert!(
+            took < SLOW_ANSWER_BY,
+            "the drain outlived the budget: {took:?}"
+        );
+    }
+
+    fn reader_over(bytes: &[u8]) -> BufReader<Box<dyn Socket>> {
+        BufReader::with_capacity(
+            READ_BUFFER,
+            Box::new(Fake {
+                incoming: std::io::Cursor::new(bytes.to_vec()),
+                outgoing: Arc::new(Mutex::new(Vec::new())),
+            }),
+        )
+    }
+
+    #[test]
+    fn discarding_consumes_exactly_the_count_and_no_more() {
+        // Bigger than `READ_BUFFER`, so it takes several fills - and the bytes
+        // after it must still be there for whatever reads next.
+        let mut bytes = vec![b'x'; READ_BUFFER * 3 + 17];
+        bytes.extend_from_slice(b"next");
+        let mut io = reader_over(&bytes);
+
+        let deadline = Deadline::starting_now(Duration::from_secs(5));
+        discard_exactly(&mut io, READ_BUFFER * 3 + 17, deadline).expect("discarded");
+
+        let mut rest = String::new();
+        io.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "next");
+    }
+
+    #[test]
+    fn discarding_nothing_reads_nothing() {
+        let mut io = reader_over(b"next");
+        let deadline = Deadline::starting_now(Duration::from_secs(5));
+        discard_exactly(&mut io, 0, deadline).expect("nothing to discard");
+
+        let mut rest = String::new();
+        io.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "next");
+    }
+
+    #[test]
+    fn discarding_past_the_end_is_incomplete() {
+        let mut io = reader_over(b"short");
+        let deadline = Deadline::starting_now(Duration::from_secs(5));
+        assert!(matches!(
+            discard_exactly(&mut io, 64, deadline),
+            Err(BodyError::Incomplete)
+        ));
+    }
+
+    #[test]
+    fn discarding_on_a_spent_budget_is_timed_out() {
+        let mut io = reader_over(b"plenty of bytes");
+        let spent = Deadline { at: Instant::now() };
+        assert!(matches!(
+            discard_exactly(&mut io, 4, spent),
+            Err(BodyError::TimedOut)
+        ));
     }
 }
