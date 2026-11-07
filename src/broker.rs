@@ -64,10 +64,11 @@ const MAX_PARKED: usize = 16;
 /// How many client-originated messages to hold for the main loop.
 ///
 /// The queue only grows while something blocks the loop - a `tasks/result` on a
-/// task with a client-chosen TTL, or a server-initiated round trip - and it
+/// task that is still running, or a server-initiated round trip - and it
 /// drains one message per iteration once that clears. Both windows are long
-/// enough (an hour, two minutes) for a client to fill memory with well-formed
-/// requests, so the queue has a ceiling and says so rather than growing.
+/// enough (the task's whole run, two minutes) for a client to fill memory with
+/// well-formed requests, so the queue has a ceiling and says so rather than
+/// growing.
 const MAX_DEFERRED: usize = 256;
 
 /// Routing state shared between the server loop and in-flight waiters.

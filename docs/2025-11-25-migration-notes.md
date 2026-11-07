@@ -204,7 +204,7 @@ the built-in handlers do this internally.
 
 ```rust
 store.await_result(&id, requestor)                     // was
-store.await_result(&id, requestor, Some(timeout))      // now, `None` waits for the TTL
+store.await_result(&id, requestor, Some(timeout))      // now, `None` waits until the task finishes
 ```
 
 See §8, N2. `Server` passes `ServerConfig::task_result_timeout`.
