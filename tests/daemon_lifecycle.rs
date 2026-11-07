@@ -355,3 +355,38 @@ fn test_daemon_survives_parent_exit() {
     let result = call_tool(&mut client, 2, "increment");
     assert!(result.contains("counter"));
 }
+
+#[test]
+fn test_the_printed_pid_is_not_the_daemons() {
+    // What `serve_daemon` documents: the original process prints the PID of
+    // the intermediate child, which exits at once. The daemon's is in the PID
+    // file. A script that `kill`ed the printed one would be signalling a
+    // process that no longer exists.
+    let bin = example_binary();
+    let sock = temp_socket();
+    let pid_file = pid_path(&sock);
+    let _guard = DaemonGuard {
+        socket: sock.clone(),
+        pid_file: pid_file.clone(),
+    };
+
+    let out = Command::new(&bin)
+        .args(["--daemon", "--socket", sock.to_str().unwrap()])
+        .output()
+        .expect("failed to spawn daemon");
+    assert!(out.status.success());
+    let printed: i32 = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("the original process prints one PID");
+
+    assert!(wait_for_file(&pid_file, Duration::from_secs(5)));
+    let daemon = read_pid(&pid_file).expect("couldn't read PID");
+
+    assert_ne!(printed, daemon, "the printed PID is not the daemon's");
+    assert!(alive(daemon), "the daemon is the one in the PID file");
+    assert!(
+        wait_for_death(printed, Duration::from_secs(5)),
+        "and the printed one has already exited"
+    );
+}

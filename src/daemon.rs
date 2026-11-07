@@ -316,6 +316,23 @@ impl<C: Send + Sync + 'static> Server<C> {
     /// - In shim mode the server you built is dropped without serving, so keep
     ///   expensive setup - loading a model, opening a database - inside
     ///   `context_factory`, which only the daemon ever calls.
+    ///
+    /// # Forking
+    ///
+    /// With `--daemon` this process forks, and `fork` copies only the calling
+    /// thread. Any other thread already running - a thread pool, a logger, a
+    /// runtime - vanishes from the daemon, and every lock it held at that
+    /// moment (the allocator's included) stays locked there forever: the
+    /// daemon deadlocks the first time it needs one.
+    ///
+    /// So call this **before starting any thread**, as the first thing `main`
+    /// does once the server is built. Setup that needs threads, or is
+    /// expensive, belongs in `context_factory`, which only the daemon calls,
+    /// after the fork.
+    ///
+    /// On Linux a process with more than one thread is refused with an
+    /// [`McpError::Internal`] naming the count,
+    /// before anything forks. On other platforms the rule is not checked.
     pub fn serve_daemon<F>(
         self,
         socket_path: impl AsRef<Path>,
@@ -374,6 +391,16 @@ impl<C: Send + Sync + 'static> Server<C> {
     /// **TCP is in the clear.** Bind the daemon's TCP listener to an interface
     /// only the people you trust can reach - a Tailscale address - never a
     /// public one. See [`TcpTransport`](crate::TcpTransport).
+    ///
+    /// # Forking
+    ///
+    /// The same rule as [`serve_daemon`](Self::serve_daemon) (its `# Forking`): with
+    /// `--daemon` this forks, so call it before starting any thread and keep
+    /// threaded or expensive setup in `context_factory`. Binding a
+    /// [`TcpSocketListener`](crate::TcpSocketListener) for the options is
+    /// fine - it is a descriptor, not a thread. On Linux a process with more
+    /// than one thread is refused before anything forks; elsewhere it is not
+    /// checked.
     pub fn serve_daemon_with<F>(self, options: DaemonOptions, context_factory: F) -> Result<()>
     where
         F: Fn(&str) -> C + Send + Sync + 'static,

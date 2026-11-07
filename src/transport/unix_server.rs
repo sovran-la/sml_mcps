@@ -32,11 +32,12 @@ use crate::transport::daemon_state::{
     ActiveGuard, Admission, BusyCheck, ConnState, Listeners, Shared, admit, describe, idle_watcher,
     release, request_shutdown, shutdown_requested,
 };
+use crate::transport::daemonize::{daemonize_fork, redirect_stdio_to_devnull};
 use crate::transport::pid_file::write_pid_file;
 use crate::transport::signals::install_signal_handlers;
 use crate::transport::{Listener, Transport, UnixSocketListener};
 use crate::types::{McpError, Result};
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -244,7 +245,26 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
     /// Double-forks, detaches via `setsid`, redirects stdio to `/dev/null`,
     /// writes a PID file next to the socket (`server.sock` -> `server.pid`),
     /// then binds the socket and enters the accept loop. The original process
-    /// prints the first child's PID and returns to the shell.
+    /// prints a PID and returns to the shell - the PID of the intermediate
+    /// child, which exits straight away, **not the daemon's**. The daemon's PID
+    /// is in the PID file, once it has bound the socket.
+    ///
+    /// # Forking
+    ///
+    /// `fork` copies only the calling thread. Any other thread this process
+    /// has started - a thread pool, a logger, a runtime - vanishes from the
+    /// daemon, and every lock it held at that moment (the allocator's
+    /// included) stays locked there forever: the daemon deadlocks the first
+    /// time it needs one.
+    ///
+    /// So call this **before starting any thread**, and put expensive setup -
+    /// loading a model, opening a database, starting workers - in
+    /// `context_factory` or in the tool setup, which run only in the daemon,
+    /// after the fork.
+    ///
+    /// On Linux a process with more than one thread is refused with an
+    /// [`McpError::Internal`] naming the count, before anything forks. On other
+    /// platforms the rule is not checked.
     pub fn serve_daemon<F>(self, socket_path: impl AsRef<Path>, context_factory: F) -> Result<()>
     where
         F: Fn(&str) -> C + Send + Sync + 'static,
@@ -625,71 +645,6 @@ fn prepare_socket_path(path: &Path, _claim: &SocketLock) -> Result<()> {
             Ok(())
         }
     }
-}
-
-/// Double-fork + setsid to detach from the controlling terminal.
-///
-/// 1. `fork` - the original parent prints the child PID and `_exit`s.
-/// 2. `setsid` - the child becomes a session leader (no controlling tty).
-/// 3. `fork` again - the grandchild can never reacquire a terminal.
-///
-/// Only the final grandchild returns `Ok(())`; everyone else `_exit`s.
-fn daemonize_fork() -> Result<()> {
-    // SAFETY: fork/setsid/_exit are async-signal-safe libc calls; we run them
-    // before spawning any threads, so there is no multi-thread fork hazard.
-    unsafe {
-        match libc::fork() {
-            -1 => return Err(io::Error::last_os_error().into()),
-            0 => {} // child continues
-            child => {
-                // Original parent: report the child PID and exit immediately
-                // without running destructors / flushing inherited buffers.
-                let mut out = io::stdout();
-                let _ = writeln!(out, "{}", child);
-                let _ = out.flush();
-                libc::_exit(0);
-            }
-        }
-
-        if libc::setsid() == -1 {
-            return Err(io::Error::last_os_error().into());
-        }
-
-        match libc::fork() {
-            -1 => return Err(io::Error::last_os_error().into()),
-            0 => {} // grandchild continues - this is the daemon
-            _ => libc::_exit(0),
-        }
-    }
-
-    Ok(())
-}
-
-/// Point stdin/stdout/stderr at `/dev/null` so the detached daemon holds no
-/// terminal file descriptors.
-fn redirect_stdio_to_devnull() -> Result<()> {
-    use std::fs::OpenOptions;
-    use std::os::unix::io::AsRawFd;
-
-    let devnull = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/null")?;
-    let fd = devnull.as_raw_fd();
-
-    // SAFETY: dup2 onto the three standard fds; `fd` is a valid open
-    // descriptor for the duration of the calls.
-    unsafe {
-        if libc::dup2(fd, libc::STDIN_FILENO) == -1
-            || libc::dup2(fd, libc::STDOUT_FILENO) == -1
-            || libc::dup2(fd, libc::STDERR_FILENO) == -1
-        {
-            return Err(io::Error::last_os_error().into());
-        }
-    }
-    // `devnull` drops here, closing the original fd; the three dup2'd copies
-    // keep the underlying open file description alive.
-    Ok(())
 }
 
 #[cfg(test)]
