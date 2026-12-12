@@ -1251,7 +1251,10 @@ mod tests {
         let log = log();
         let cli = cli().command(SubCommand::new("doctor", ""), recorder(&log));
 
-        run(cli, &["my-mcp", "doctor", "--fix", "-v", "extra"]);
+        assert_eq!(
+            run(cli, &["my-mcp", "doctor", "--fix", "-v", "extra"]),
+            success()
+        );
 
         assert_eq!(seen(&log), [["--fix", "-v", "extra"]]);
     }
@@ -1289,7 +1292,7 @@ mod tests {
             .on_serve(recorder(&serve))
             .on_health(recorder(&health));
 
-        run(cli, &["my-mcp", "health"]);
+        assert_eq!(run(cli, &["my-mcp", "health"]), success());
 
         assert!(seen(&serve).is_empty());
         assert_eq!(seen(&health).len(), 1);
@@ -1301,7 +1304,7 @@ mod tests {
         let second = log();
         let cli = cli().on_serve(recorder(&first)).on_serve(recorder(&second));
 
-        run(cli, &["my-mcp", "serve"]);
+        assert_eq!(run(cli, &["my-mcp", "serve"]), success());
 
         assert!(seen(&first).is_empty());
         assert_eq!(seen(&second).len(), 1);
@@ -1523,7 +1526,10 @@ mod tests {
         let log = log();
         let cli = cli().on_install(refuser(&log));
 
-        run(cli, &["my-mcp", "install", "--client", "cursor"]);
+        assert_eq!(
+            run(cli, &["my-mcp", "install", "--client", "cursor"]),
+            failure()
+        );
 
         assert_eq!(seen(&log), [["--client", "cursor"]]);
     }
