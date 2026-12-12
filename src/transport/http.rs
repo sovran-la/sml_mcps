@@ -2062,17 +2062,48 @@ mod http_server_tests {
     use crate::server::{Server, ServerConfig, Tool, ToolEnv};
     use crate::types::{CallToolResult, Result};
     use serde_json::Value;
+    use std::collections::HashSet;
     use std::io::{Read, Write};
     use std::net::TcpStream;
-    use std::sync::atomic::{AtomicI64, AtomicU16, Ordering};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicI64, Ordering};
     use std::thread;
     use std::time::Duration;
 
-    // Port counter to avoid conflicts between tests
-    static PORT: AtomicU16 = AtomicU16::new(13000);
-
+    /// A free port for a test server, from the OS.
+    ///
+    /// Binding port 0 makes the kernel pick an unused ephemeral port; the
+    /// probe listener is dropped so the server under test can bind it. This
+    /// used to count up from a fixed 13000, which collided whenever two test
+    /// processes ran at once - and since a failed bind was ignored, a test
+    /// could talk to the other process's server. Ports handed out are
+    /// remembered, so this process never gets the same one twice even if the
+    /// kernel offers it again.
     fn next_port() -> u16 {
-        PORT.fetch_add(1, Ordering::SeqCst)
+        static HANDED_OUT: Mutex<Option<HashSet<u16>>> = Mutex::new(None);
+        let mut handed_out = HANDED_OUT.lock().unwrap_or_else(|e| e.into_inner());
+        let handed_out = handed_out.get_or_insert_with(HashSet::new);
+        loop {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|probe| probe.local_addr())
+                .expect("no free loopback port")
+                .port();
+            if handed_out.insert(port) {
+                return port;
+            }
+        }
+    }
+
+    #[test]
+    fn next_port_hands_out_distinct_bindable_ports() {
+        let ports: Vec<u16> = (0..64).map(|_| next_port()).collect();
+        let distinct: HashSet<u16> = ports.iter().copied().collect();
+        assert_eq!(distinct.len(), ports.len(), "a port was handed out twice");
+        for port in ports {
+            assert_ne!(port, 0);
+            std::net::TcpListener::bind(("127.0.0.1", port))
+                .unwrap_or_else(|e| panic!("port {port} was not free: {e}"));
+        }
     }
 
     // Test context
@@ -2565,7 +2596,7 @@ mod http_server_tests {
         let server_addr = addr.clone();
         thread::spawn(move || {
             let counter = Arc::new(AtomicI64::new(0));
-            let _ = HttpServer::new(ServerConfig::default())
+            HttpServer::new(ServerConfig::default())
                 .max_connections(max_connections)
                 .read_timeout(read_timeout)
                 .with_tools(|s: &mut Server<TestContext>| {
@@ -2574,7 +2605,8 @@ mod http_server_tests {
                 })
                 .serve(&server_addr, move || TestContext {
                     counter: counter.clone(),
-                });
+                })
+                .expect("test server failed to start");
         });
 
         thread::sleep(Duration::from_millis(100));
@@ -2588,7 +2620,7 @@ mod http_server_tests {
         let server_addr = addr.clone();
         thread::spawn(move || {
             let counter = Arc::new(AtomicI64::new(0));
-            let _ = HttpServer::new(config)
+            HttpServer::new(config)
                 .origin_policy(policy)
                 .with_tools(|s: &mut Server<TestContext>| {
                     s.add_tool(EchoTool)?;
@@ -2604,7 +2636,8 @@ mod http_server_tests {
                 })
                 .serve(&server_addr, move || TestContext {
                     counter: counter.clone(),
-                });
+                })
+                .expect("test server failed to start");
         });
 
         thread::sleep(Duration::from_millis(100));
@@ -2815,14 +2848,15 @@ mod http_server_tests {
 
         let server_addr = addr.clone();
         thread::spawn(move || {
-            let _ = HttpServer::new(ServerConfig::default())
+            HttpServer::new(ServerConfig::default())
                 .with_tools(|s: &mut Server<TestContext>| {
                     s.add_tool(EchoTool)?;
                     Ok(())
                 })
                 .serve(&server_addr, || -> TestContext {
                     panic!("context factory exploded")
-                });
+                })
+                .expect("test server failed to start");
         });
         thread::sleep(Duration::from_millis(100));
 
@@ -2873,7 +2907,7 @@ mod http_server_tests {
 
         let server_addr = addr.clone();
         thread::spawn(move || {
-            let _ = HttpServer::new(ServerConfig::default())
+            HttpServer::new(ServerConfig::default())
                 .with_tools(move |s: &mut Server<TestContext>| {
                     runs.fetch_add(1, Ordering::SeqCst);
                     s.add_tool(EchoTool)?;
@@ -2886,7 +2920,8 @@ mod http_server_tests {
                 })
                 .serve(&server_addr, || TestContext {
                     counter: Arc::new(AtomicI64::new(0)),
-                });
+                })
+                .expect("test server failed to start");
         });
 
         thread::sleep(Duration::from_millis(100));
@@ -3264,7 +3299,7 @@ mod http_server_tests {
         let their_gate = Arc::clone(&gate);
         thread::spawn(move || {
             let counter = Arc::new(AtomicI64::new(0));
-            let _ = HttpServer::new(ServerConfig::default())
+            HttpServer::new(ServerConfig::default())
                 // Room for exactly one connection at a time.
                 .max_connections(1)
                 .with_tools(move |s: &mut Server<TestContext>| {
@@ -3275,7 +3310,8 @@ mod http_server_tests {
                 })
                 .serve(&server_addr, move || TestContext {
                     counter: counter.clone(),
-                });
+                })
+                .expect("test server failed to start");
         });
         thread::sleep(Duration::from_millis(100));
 
@@ -3686,7 +3722,7 @@ mod http_server_tests {
         let server_certificate = certificate.clone();
         thread::spawn(move || {
             let counter = Arc::new(AtomicI64::new(0));
-            let _ = HttpServer::new(ServerConfig::default())
+            HttpServer::new(ServerConfig::default())
                 .with_tools(|s: &mut Server<TestContext>| {
                     s.add_tool(EchoTool)?;
                     Ok(())
@@ -3695,7 +3731,8 @@ mod http_server_tests {
                     TestContext {
                         counter: counter.clone(),
                     }
-                });
+                })
+                .expect("test server failed to start");
         });
         thread::sleep(Duration::from_millis(200));
 
@@ -4282,14 +4319,15 @@ mod http_server_tests {
         let server_addr = addr.clone();
         let handle = thread::spawn(move || {
             let counter = Arc::new(AtomicI64::new(0));
-            let _ = HttpServer::new(config)
+            HttpServer::new(config)
                 .with_tools(|s: &mut Server<TestContext>| {
                     s.add_tool(EchoTool)?;
                     Ok(())
                 })
                 .serve(&server_addr, move || TestContext {
                     counter: counter.clone(),
-                });
+                })
+                .expect("test server failed to start");
         });
 
         // Give server time to start
@@ -4321,14 +4359,15 @@ mod http_server_tests {
         let server_addr = addr.clone();
         let handle = thread::spawn(move || {
             let counter = Arc::new(AtomicI64::new(0));
-            let _ = HttpServer::new(config)
+            HttpServer::new(config)
                 .with_tools(|s: &mut Server<TestContext>| {
                     s.add_tool(EchoTool)?;
                     Ok(())
                 })
                 .serve(&server_addr, move || TestContext {
                     counter: counter.clone(),
-                });
+                })
+                .expect("test server failed to start");
         });
 
         thread::sleep(Duration::from_millis(100));
@@ -4359,14 +4398,15 @@ mod http_server_tests {
         let server_addr = addr.clone();
         let handle = thread::spawn(move || {
             let counter = Arc::new(AtomicI64::new(0));
-            let _ = HttpServer::new(config)
+            HttpServer::new(config)
                 .with_tools(|s: &mut Server<TestContext>| {
                     s.add_tool(NotifyTool)?;
                     Ok(())
                 })
                 .serve(&server_addr, move || TestContext {
                     counter: counter.clone(),
-                });
+                })
+                .expect("test server failed to start");
         });
 
         thread::sleep(Duration::from_millis(100));
@@ -4399,14 +4439,15 @@ mod http_server_tests {
         let server_addr = addr.clone();
         let handle = thread::spawn(move || {
             let counter = Arc::new(AtomicI64::new(0));
-            let _ = HttpServer::new(config)
+            HttpServer::new(config)
                 .with_tools(|s: &mut Server<TestContext>| {
                     s.add_tool(EchoTool)?;
                     Ok(())
                 })
                 .serve(&server_addr, move || TestContext {
                     counter: counter.clone(),
-                });
+                })
+                .expect("test server failed to start");
         });
 
         thread::sleep(Duration::from_millis(100));
@@ -4436,7 +4477,7 @@ mod http_server_tests {
         let server_addr = addr.clone();
         let handle = thread::spawn(move || {
             let counter = Arc::new(AtomicI64::new(0));
-            let _ = HttpServer::new(config)
+            HttpServer::new(config)
                 .endpoint("/custom/path")
                 .with_tools(|s: &mut Server<TestContext>| {
                     s.add_tool(EchoTool)?;
@@ -4444,7 +4485,8 @@ mod http_server_tests {
                 })
                 .serve(&server_addr, move || TestContext {
                     counter: counter.clone(),
-                });
+                })
+                .expect("test server failed to start");
         });
 
         thread::sleep(Duration::from_millis(100));
@@ -4479,14 +4521,15 @@ mod http_server_tests {
 
         let server_addr = addr.clone();
         let handle = thread::spawn(move || {
-            let _ = HttpServer::new(config)
+            HttpServer::new(config)
                 .with_tools(|s: &mut Server<TestContext>| {
                     s.add_tool(CounterTool)?;
                     Ok(())
                 })
                 .serve(&server_addr, move || TestContext {
                     counter: counter_for_server.clone(),
-                });
+                })
+                .expect("test server failed to start");
         });
 
         thread::sleep(Duration::from_millis(100));
@@ -4522,7 +4565,7 @@ mod http_server_tests {
         let server_addr = addr.clone();
         let handle = thread::spawn(move || {
             let counter = Arc::new(AtomicI64::new(0));
-            let _ = HttpServer::new(config)
+            HttpServer::new(config)
                 .with_tools(|s: &mut Server<TestContext>| {
                     s.add_tool(EchoTool)?;
                     s.add_tool(NotifyTool)?;
@@ -4531,7 +4574,8 @@ mod http_server_tests {
                 })
                 .serve(&server_addr, move || TestContext {
                     counter: counter.clone(),
-                });
+                })
+                .expect("test server failed to start");
         });
 
         thread::sleep(Duration::from_millis(100));
@@ -4714,7 +4758,7 @@ mod http_server_tests {
 
             let server_addr = addr.clone();
             thread::spawn(move || {
-                let _ = HttpServer::new(ServerConfig::default())
+                HttpServer::new(ServerConfig::default())
                     .max_connections(4)
                     .read_timeout(Duration::from_secs(1))
                     .with_tools(|s: &mut Server<AuthContext>| {
@@ -4723,7 +4767,8 @@ mod http_server_tests {
                     })
                     .serve_with_auth(&server_addr, bound_validator(), |claims| AuthContext {
                         user_id: claims.user_id().to_string(),
-                    });
+                    })
+                    .expect("test server failed to start");
             });
             thread::sleep(Duration::from_millis(100));
 
@@ -4780,14 +4825,15 @@ mod http_server_tests {
 
             let server_addr = addr.clone();
             thread::spawn(move || {
-                let _ = HttpServer::new(ServerConfig::default())
+                HttpServer::new(ServerConfig::default())
                     .with_tools(|s: &mut Server<AuthContext>| {
                         s.add_tool(WhoamiTool)?;
                         Ok(())
                     })
                     .serve_with_auth(&server_addr, bound_validator(), |claims| AuthContext {
                         user_id: claims.user_id().to_string(),
-                    });
+                    })
+                    .expect("test server failed to start");
             });
             thread::sleep(Duration::from_millis(100));
 
@@ -4853,14 +4899,15 @@ mod http_server_tests {
 
             let server_addr = addr.clone();
             let handle = thread::spawn(move || {
-                let _ = HttpServer::new(config)
+                HttpServer::new(config)
                     .with_tools(|s: &mut Server<AuthContext>| {
                         s.add_tool(WhoamiTool)?;
                         Ok(())
                     })
                     .serve_with_auth(&server_addr, bound_validator(), |claims| AuthContext {
                         user_id: claims.user_id().to_string(),
-                    });
+                    })
+                    .expect("test server failed to start");
             });
 
             thread::sleep(Duration::from_millis(100));
@@ -4888,14 +4935,15 @@ mod http_server_tests {
 
             let server_addr = addr.clone();
             let handle = thread::spawn(move || {
-                let _ = HttpServer::new(config)
+                HttpServer::new(config)
                     .with_tools(|s: &mut Server<AuthContext>| {
                         s.add_tool(WhoamiTool)?;
                         Ok(())
                     })
                     .serve_with_auth(&server_addr, bound_validator(), |claims| AuthContext {
                         user_id: claims.user_id().to_string(),
-                    });
+                    })
+                    .expect("test server failed to start");
             });
 
             thread::sleep(Duration::from_millis(100));
@@ -4963,7 +5011,7 @@ mod http_server_tests {
 
             thread::spawn(move || {
                 let resource = ResourceUri::parse(RESOURCE).unwrap();
-                let _ = HttpServer::new(ServerConfig {
+                HttpServer::new(ServerConfig {
                     name: "protected".into(),
                     ..Default::default()
                 })
@@ -4978,7 +5026,8 @@ mod http_server_tests {
                     |claims| AuthContext {
                         user_id: claims.user_id().to_string(),
                     },
-                );
+                )
+                .expect("test server failed to start");
             });
 
             thread::sleep(Duration::from_millis(100));
@@ -5066,7 +5115,7 @@ mod http_server_tests {
             let server_addr = addr.clone();
 
             thread::spawn(move || {
-                let _ = HttpServer::new(ServerConfig::default())
+                HttpServer::new(ServerConfig::default())
                     .protected_resource(metadata())
                     .require_scopes(["files:write"])
                     .with_tools(|s: &mut Server<AuthContext>| {
@@ -5075,7 +5124,8 @@ mod http_server_tests {
                     })
                     .serve_with_auth(&server_addr, bound_validator(), |claims| AuthContext {
                         user_id: claims.user_id().to_string(),
-                    });
+                    })
+                    .expect("test server failed to start");
             });
             thread::sleep(Duration::from_millis(100));
 
@@ -5175,7 +5225,7 @@ mod http_server_tests {
             let addr = format!("127.0.0.1:{}", next_port());
             let server_addr = addr.clone();
             thread::spawn(move || {
-                let _ = HttpServer::new(ServerConfig::default())
+                HttpServer::new(ServerConfig::default())
                     .with_tools(|s: &mut Server<AuthContext>| {
                         s.add_tool(TaskTool)?;
                         s.enable_tasks(Default::default(), || AuthContext {
@@ -5185,7 +5235,8 @@ mod http_server_tests {
                     })
                     .serve_with_auth(&server_addr, bound_validator(), |claims| AuthContext {
                         user_id: claims.user_id().to_string(),
-                    });
+                    })
+                    .expect("test server failed to start");
             });
             thread::sleep(Duration::from_millis(100));
 
@@ -5273,7 +5324,7 @@ mod http_server_tests {
             let addr = format!("127.0.0.1:{}", next_port());
             let server_addr = addr.clone();
             thread::spawn(move || {
-                let _ = HttpServer::new(ServerConfig::default())
+                HttpServer::new(ServerConfig::default())
                     .with_tools(|s: &mut Server<AuthContext>| {
                         s.add_tool(WhoamiTool)?;
                         s.enable_tasks(Default::default(), || AuthContext {
@@ -5283,7 +5334,8 @@ mod http_server_tests {
                     })
                     .serve_with_auth(&server_addr, bound_validator(), |claims| AuthContext {
                         user_id: claims.user_id().to_string(),
-                    });
+                    })
+                    .expect("test server failed to start");
             });
             thread::sleep(Duration::from_millis(100));
 
@@ -5485,14 +5537,15 @@ mod http_server_tests {
             let addr = format!("127.0.0.1:{}", next_port());
             let server_addr = addr.clone();
             thread::spawn(move || {
-                let _ = HttpServer::new(ServerConfig::default())
+                HttpServer::new(ServerConfig::default())
                     .with_tools(|s: &mut Server<AuthContext>| {
                         s.add_tool(WhoamiTool)?;
                         Ok(())
                     })
                     .serve_with_auth(&server_addr, bound_validator(), |claims| AuthContext {
                         user_id: claims.user_id().to_string(),
-                    });
+                    })
+                    .expect("test server failed to start");
             });
             thread::sleep(Duration::from_millis(100));
 
@@ -5521,14 +5574,15 @@ mod http_server_tests {
 
             let server_addr = addr.clone();
             let handle = thread::spawn(move || {
-                let _ = HttpServer::new(config)
+                HttpServer::new(config)
                     .with_tools(|s: &mut Server<AuthContext>| {
                         s.add_tool(WhoamiTool)?;
                         Ok(())
                     })
                     .serve_with_auth(&server_addr, bound_validator(), |claims| AuthContext {
                         user_id: claims.user_id().to_string(),
-                    });
+                    })
+                    .expect("test server failed to start");
             });
 
             thread::sleep(Duration::from_millis(100));
