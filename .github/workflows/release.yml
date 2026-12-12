@@ -1,17 +1,15 @@
 name: Release
 
+# Publishes the version that is already in Cargo.toml, with the notes already
+# under its heading in CHANGELOG.md. The developer owns both, in the commit
+# that makes the change (see CHANGELOG.md for the 0.BREAKING.FEATUREORFIX
+# scheme); this workflow only checks them, tags, publishes and cuts the GitHub
+# release. It used to bump the version itself with semver's major/minor/patch,
+# which disagreed with the scheme and would have bumped a hand-set version
+# a second time.
+
 on:
   workflow_dispatch:
-    inputs:
-      version:
-        description: 'Version bump type (BREAKING.FEATURE.FIX)'
-        required: true
-        default: 'fix'
-        type: choice
-        options:
-          - fix
-          - feature
-          - breaking
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,99 +18,64 @@ jobs:
   release:
     name: Release
     runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install cargo-edit
-        run: cargo install cargo-edit
+      - name: Read version
+        id: version
+        run: |
+          VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Releasing $VERSION"
 
-      - name: Configure git
+      - name: Refuse a version that is already tagged
+        run: |
+          if git rev-parse -q --verify "refs/tags/v${{ steps.version.outputs.version }}" >/dev/null; then
+            echo "::error::v${{ steps.version.outputs.version }} is already tagged. Bump the version in Cargo.toml first."
+            exit 1
+          fi
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          awk -v v="$VERSION" '
+            $0 == "## " v || $0 == "## v" v { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > /tmp/notes.md
+          if ! grep -q '[^[:space:]]' /tmp/notes.md; then
+            echo "::error::CHANGELOG.md has no entry under '## $VERSION'. Write one first."
+            exit 1
+          fi
+
+      - name: Check the package
+        run: cargo publish --dry-run
+
+      - name: Tag
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-
-      - name: Map version type to semver
-        id: map
-        run: |
-          # Map our naming to cargo-edit's expected values
-          # BREAKING.FEATURE.FIX -> major.minor.patch
-          case "${{ github.event.inputs.version }}" in
-            breaking) echo "bump=major" >> $GITHUB_OUTPUT ;;
-            feature)  echo "bump=minor" >> $GITHUB_OUTPUT ;;
-            fix)      echo "bump=patch" >> $GITHUB_OUTPUT ;;
-          esac
-
-      - name: Bump version
-        id: bump
-        run: |
-          cargo set-version --bump ${{ steps.map.outputs.bump }}
-          VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-
-      - name: Generate changelog
-        id: changelog
-        run: |
-          LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
-          if [ -z "$LAST_TAG" ]; then
-            COMMITS=$(git log --pretty=format:"- %s (%h)" --reverse)
-          else
-            COMMITS=$(git log ${LAST_TAG}..HEAD --pretty=format:"- %s (%h)" --reverse)
-          fi
-          
-          echo "## v${{ steps.bump.outputs.version }}" > /tmp/notes.md
-          echo "" >> /tmp/notes.md
-          echo "### Changes (${{ github.event.inputs.version }})" >> /tmp/notes.md
-          echo "" >> /tmp/notes.md
-          echo "$COMMITS" >> /tmp/notes.md
-          
-          {
-            echo 'notes<<EOF'
-            cat /tmp/notes.md
-            echo 'EOF'
-          } >> $GITHUB_OUTPUT
-
-      - name: Update CHANGELOG.md
-        run: |
-          if [ -f CHANGELOG.md ]; then
-            cat /tmp/notes.md > /tmp/new_changelog.md
-            echo "" >> /tmp/new_changelog.md
-            cat CHANGELOG.md >> /tmp/new_changelog.md
-            mv /tmp/new_changelog.md CHANGELOG.md
-          else
-            echo "# Changelog" > CHANGELOG.md
-            echo "" >> CHANGELOG.md
-            cat /tmp/notes.md >> CHANGELOG.md
-          fi
-
-      - name: Commit and tag
-        run: |
-          git add Cargo.toml CHANGELOG.md Cargo.lock || true
-          git commit -m "chore: release v${{ steps.bump.outputs.version }}"
-          git tag -a "v${{ steps.bump.outputs.version }}" -m "Release v${{ steps.bump.outputs.version }}"
-
-      - name: Push changes
-        run: |
-          git push origin main
-          git push origin "v${{ steps.bump.outputs.version }}"
+          git tag -a "v${{ steps.version.outputs.version }}" -m "Release v${{ steps.version.outputs.version }}"
 
       - name: Publish to crates.io
         run: cargo publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
+      - name: Push tag
+        run: git push origin "v${{ steps.version.outputs.version }}"
+
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.bump.outputs.version }}
-          name: v${{ steps.bump.outputs.version }}
-          body: ${{ steps.changelog.outputs.notes }}
-          draft: false
-          prerelease: false
+          tag_name: v${{ steps.version.outputs.version }}
+          name: v${{ steps.version.outputs.version }}
+          body_path: /tmp/notes.md

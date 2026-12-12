@@ -62,13 +62,22 @@ one commit per finding ID.
   as well as globally, and eviction takes the least-recently-used session with
   no running tasks first.
 
-### Known, not fixed in this release
+### Build and release
 
-- `rust-version = "1.85"` is not true for `--features auth`: `jsonwebtoken`
-  pulls `time` 0.3.55, which needs 1.88. Every other feature set builds and
-  passes on 1.85.
-- HTTP tests bind fixed ports from 13000 and ignore a failed bind; two test
-  processes at once can collide.
+- **MSRV is now 1.88** (was 1.85). The 1.85 claim was not true for
+  `--features auth`: a fresh resolve takes `jsonwebtoken` -> `simple_asn1` ->
+  `time` 0.3.55, which needs 1.88. CI gained an MSRV job that checks every
+  feature on 1.88 against a fresh resolve.
+- `repository` points at `github.com/sovran-la/sml_mcps`, where the crate now
+  lives.
+- HTTP tests take a free port from the OS instead of counting up from 13000,
+  and a test server that fails to start now fails its test. Two test processes
+  at once could collide before, and a request could reach the other process's
+  server.
+- The release workflow publishes the version and changelog entry already in
+  the tree, instead of bumping with semver's major/minor/patch, which
+  disagreed with `0.BREAKING.FEATUREORFIX`. It refuses to run if the tag exists
+  or `CHANGELOG.md` has no section for the version.
 
 ## 0.7.3
 
