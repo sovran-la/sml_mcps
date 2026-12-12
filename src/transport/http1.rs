@@ -1448,7 +1448,7 @@ struct Slot {
 impl Slot {
     fn claim(live: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
         // `fetch_update` spelled out: newer toolchains deprecate it in favour
-        // of `try_update`, which does not exist at our 1.85 MSRV.
+        // of `try_update`, which does not exist at our 1.88 MSRV.
         let mut count = live.load(Ordering::SeqCst);
         loop {
             if count >= max {

@@ -36,6 +36,21 @@ jobs:
       - name: Run tests
         run: cargo test ${{ matrix.features }}
 
+  # `rust-version` in Cargo.toml is a promise to consumers, who resolve fresh.
+  # No lockfile is committed, so this resolves fresh too, and checks every
+  # feature on exactly that toolchain. Keep the version in step with Cargo.toml.
+  msrv:
+    name: MSRV (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.88
+
+      - name: Check every feature
+        run: cargo check --all-features --all-targets
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
