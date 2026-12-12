@@ -545,11 +545,11 @@ fn handle_connection<C, F>(
     let context = factory(&conn_id);
     let mut server: Server<C> = Server::new(config);
 
-    if let Some(setup) = setup.as_ref() {
-        if let Err(e) = setup(&mut server) {
-            eprintln!("[{}] tool setup failed: {}", conn_id, e);
-            return;
-        }
+    if let Some(setup) = setup.as_ref()
+        && let Err(e) = setup(&mut server)
+    {
+        eprintln!("[{}] tool setup failed: {}", conn_id, e);
+        return;
     }
 
     if let Err(e) = server.start(transport, context) {

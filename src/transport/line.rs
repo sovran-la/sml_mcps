@@ -143,10 +143,10 @@ impl<R: DeadlineRead> LineReader<R> {
             // Re-applied every pass so the remaining budget shrinks as bytes
             // trickle in; without that, a slow peer could hold the read open
             // for `timeout` per syscall rather than per message.
-            if let Some(deadline) = deadline {
-                if Instant::now() >= deadline {
-                    return Err(timed_out(timeout));
-                }
+            if let Some(deadline) = deadline
+                && Instant::now() >= deadline
+            {
+                return Err(timed_out(timeout));
             }
             self.arm(deadline)?;
 
@@ -295,10 +295,10 @@ mod tests {
                 // Not here yet. Expire if we are past the deadline, otherwise
                 // wait a beat and look again - which is what a blocking socket
                 // read does.
-                if let Some(deadline) = self.deadline {
-                    if Instant::now() >= deadline {
-                        return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
-                    }
+                if let Some(deadline) = self.deadline
+                    && Instant::now() >= deadline
+                {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
                 }
                 drop(chunks);
                 std::thread::sleep(Duration::from_millis(2));

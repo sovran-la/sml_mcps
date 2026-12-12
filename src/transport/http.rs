@@ -1054,18 +1054,18 @@ impl<C: Send + Sync + 'static> HttpServer<C> {
 
         // Only a *present* Origin is validated. Non-browser clients omit it,
         // and DNS rebinding requires a browser, which always sends it.
-        if let Some(origin) = header_value(request, "Origin") {
-            if !self.origin_policy.is_allowed(origin) {
-                // Behind the gate, and only there: this is a line any peer can
-                // make the server write, without authenticating, once per
-                // request - carrying text the peer chose.
-                self.trace(|| format!("  ✗ Rejected Origin: {}", origin));
-                return Some(error_response(
-                    403,
-                    -32600,
-                    format!("Forbidden: disallowed Origin `{}`", origin),
-                ));
-            }
+        if let Some(origin) = header_value(request, "Origin")
+            && !self.origin_policy.is_allowed(origin)
+        {
+            // Behind the gate, and only there: this is a line any peer can
+            // make the server write, without authenticating, once per
+            // request - carrying text the peer chose.
+            self.trace(|| format!("  ✗ Rejected Origin: {}", origin));
+            return Some(error_response(
+                403,
+                -32600,
+                format!("Forbidden: disallowed Origin `{}`", origin),
+            ));
         }
 
         None

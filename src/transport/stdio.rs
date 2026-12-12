@@ -110,12 +110,12 @@ impl Read for Stdin {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         const STDIN: libc::c_int = 0;
 
-        if let Some(deadline) = self.deadline {
-            if !poll_readable(STDIN, deadline)? {
-                // Same shape a socket read timeout takes, which is what
-                // `LineReader` recognizes.
-                return Err(io::Error::from(io::ErrorKind::WouldBlock));
-            }
+        if let Some(deadline) = self.deadline
+            && !poll_readable(STDIN, deadline)?
+        {
+            // Same shape a socket read timeout takes, which is what
+            // `LineReader` recognizes.
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
 
         // SAFETY: `buf` is a valid writable slice of exactly `buf.len()` bytes,

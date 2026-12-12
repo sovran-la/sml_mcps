@@ -368,10 +368,10 @@ impl<'a> ToolEnv<'a> {
                 // However this ended, the transport goes back to blocking
                 // reads: the server loop after us must not inherit a deadline
                 // it never asked for.
-                if deadline.is_some() {
-                    if let Ok(mut guard) = reader.lock() {
-                        let _ = guard.set_read_timeout(None);
-                    }
+                if deadline.is_some()
+                    && let Ok(mut guard) = reader.lock()
+                {
+                    let _ = guard.set_read_timeout(None);
                 }
                 outcome
             }
@@ -2487,17 +2487,14 @@ impl<C: Send + Sync + 'static> Server<C> {
                 // early when it is listening. The record can already be gone
                 // here: a TTL of zero expires on the next operation, which is
                 // this `get`, and a full store may evict it for a newer task.
-                if let Ok(task) = store.get(&task_id, owner.as_deref()) {
-                    if let Some(transport) = &transport {
-                        if let Ok(params) = serde_json::to_value(&task) {
-                            let notification = JsonRpcMessage::notification(
-                                "notifications/tasks/status",
-                                Some(params),
-                            );
-                            if let Ok(mut guard) = transport.lock() {
-                                let _ = guard.write(&notification);
-                            }
-                        }
+                if let Ok(task) = store.get(&task_id, owner.as_deref())
+                    && let Some(transport) = &transport
+                    && let Ok(params) = serde_json::to_value(&task)
+                {
+                    let notification =
+                        JsonRpcMessage::notification("notifications/tasks/status", Some(params));
+                    if let Ok(mut guard) = transport.lock() {
+                        let _ = guard.write(&notification);
                     }
                 }
             });
@@ -2682,15 +2679,14 @@ impl<C: Send + Sync + 'static> Server<C> {
         // "Servers MUST: Validate all tool inputs." Reported as a Tool
         // Execution Error rather than a protocol error, per SEP-1303: the model
         // sees the text and can retry with corrected arguments.
-        if self.config.validate_tool_input {
-            if let Some(schema) = &input {
-                if let Err(problem) = schema.check_arguments(&arguments) {
-                    return Ok(serde_json::to_value(CallToolResult::error(format!(
-                        "Invalid arguments for `{}`: {}",
-                        params.name, problem
-                    )))?);
-                }
-            }
+        if self.config.validate_tool_input
+            && let Some(schema) = &input
+            && let Err(problem) = schema.check_arguments(&arguments)
+        {
+            return Ok(serde_json::to_value(CallToolResult::error(format!(
+                "Invalid arguments for `{}`: {}",
+                params.name, problem
+            )))?);
         }
 
         // Task-augmentation negotiation happens on two levels: the server
