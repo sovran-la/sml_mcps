@@ -707,6 +707,12 @@ back - including comments, in Codex's hand-written TOML. The previous contents
 are kept as `.bak`, the write itself goes through a rename, and both directions
 are idempotent.
 
+The command written is the running binary's path. When that path is inside a
+Homebrew `Cellar` (always so on Linux; on macOS only when launched by that path),
+it is written as `<prefix>/opt/<formula>/...` instead, provided that link
+resolves to it, so a client's config survives `brew upgrade`. A macOS launch
+through `<prefix>/bin` already names that stable path and is written unchanged.
+
 A server whose tools should not stop for an approval prompt says so on its
 entry:
 
