@@ -124,10 +124,22 @@ fn irregular_paths_are_not_rewritten() {
     // `.` and `..` are not plain components.
     not_a_cellar("/opt/homebrew/Cellar/./x/1.0/bin/x");
     not_a_cellar("/opt/homebrew/Cellar/x/1.0/../bin/x");
+    // What macOS reports for `../x/1.0/bin/x` run from `Cellar/x`.
+    not_a_cellar("/opt/homebrew/Cellar/x/../x/1.0/bin/x");
     // A relative path is not one a running binary reports.
     not_a_cellar("Cellar/x/1.0/bin/x");
     not_a_cellar("opt/homebrew/Cellar/x/1.0/bin/x");
     not_a_cellar("");
+}
+
+#[test]
+fn a_parent_component_before_the_cellar_is_part_of_the_prefix() {
+    let (path, _) = rewrite(
+        "/home/me/../linuxbrew/Cellar/x/1.0/bin/x",
+        "/home/me/../linuxbrew/opt/x/bin/x",
+    );
+
+    assert_eq!(path, Path::new("/home/me/../linuxbrew/opt/x/bin/x"));
 }
 
 #[test]

@@ -37,9 +37,14 @@ pub(crate) fn command_for(exe: &Path) -> String {
 ///
 /// The shape is matched on whole path components: `Cellar` exactly (not
 /// `MyCellar`, not `cellar`), followed by a formula, a version and at least
-/// one more component. A path that is relative, or whose text has an empty or
-/// `.` component, is not rewritten - it is not the form an operating system
-/// reports for a running binary, and unchanged is always the safe answer.
+/// one more component. A path that is relative, or whose text has a `.` or
+/// empty component anywhere or a `..` after `Cellar`, is left unchanged by
+/// choice, as 0.7.4 left it, rather than resolved; re-running `install`
+/// through `bin/` or `opt/` fixes it. Such paths do occur: macOS keeps the `..`
+/// in `../cli/1.0/bin/cli` launched from `Cellar/cli`. That `..` fails the
+/// plain-component check in [`opt_candidate`]; `.` and empty components are
+/// caught by [`has_irregular_component`], since [`Path::components`] drops
+/// them. A `..` before `Cellar` is just part of the prefix.
 ///
 /// A path with more than one `Cellar` component has a candidate for each one
 /// that has the shape. They are tried innermost first, and the first that
