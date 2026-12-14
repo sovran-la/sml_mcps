@@ -1,5 +1,11 @@
-//! Configs written by 0.7.4, which named a Homebrew binary by its versioned
-//! Cellar path, are reported outdated and rewritten by the next `install`.
+//! A config in the shape 0.7.4 wrote for a Homebrew binary - its versioned
+//! Cellar path - goes from outdated to installed through `install` in both
+//! formats, and is still removed by `uninstall`.
+//!
+//! This test binary is not in a Cellar, so these show only that a different
+//! command is replaced by [`ServerEntry::command`], whatever it returns. That
+//! `install` run from a Cellar path writes the `opt` path is checked with a real
+//! binary in `tests/cli_brew_e2e.rs`.
 
 use crate::cli::install::{CodexClient, InstallStatus, JsonClient, McpClient, ServerEntry};
 use serde_json::{Value, json};
