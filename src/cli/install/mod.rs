@@ -8,8 +8,8 @@
 //!
 //! What gets written is a [`ServerEntry`] - the name a server registers under,
 //! the arguments that start it, and any environment it needs pinned. Everything
-//! else in the entry is worked out here: the command is [`std::env::current_exe`],
-//! so a config always points at the binary that wrote it.
+//! else in the entry is worked out here: the command is the running binary's
+//! path ([`ServerEntry::command`]), so a config points at the binary that wrote it.
 //!
 //! The rules a client's config file is edited under, which are the same for
 //! every implementation:
@@ -45,6 +45,7 @@
 
 mod clients;
 mod codex_client;
+mod command_path;
 mod json_client;
 
 pub use clients::{all_clients, clients_under, home_dir};
@@ -179,7 +180,7 @@ impl ServerEntry {
     }
 
     /// The command a client should run: the absolute path of the running
-    /// binary.
+    /// binary, or a Homebrew one's `opt/<formula>` path, which survives upgrades.
     ///
     /// A config always names the thing that wrote it, which is why
     /// [`InstallStatus::NeedsUpdate`] exists and why `install` is worth
@@ -188,7 +189,7 @@ impl ServerEntry {
     /// `PATH` - not ideal, but better than writing nothing.
     pub fn command(&self) -> String {
         std::env::current_exe()
-            .map(|path| path.display().to_string())
+            .map(|exe| command_path::command_for(&exe))
             .unwrap_or_else(|_| self.name.to_string())
     }
 
@@ -647,6 +648,7 @@ mod tests {
 
     #[test]
     fn the_entry_names_the_running_binary() {
+        // The test binary is not in a Homebrew Cellar, so it is named as-is.
         let command = entry().command();
 
         assert_eq!(

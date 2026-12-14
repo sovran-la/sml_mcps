@@ -3,6 +3,24 @@
 Before 1.0, versioning is `0.BREAKING.FEATUREORFIX`. Compatible additions
 and fixes increment the last component; breaking changes increment the middle.
 
+## 0.7.5
+
+- `install` writes a Homebrew-installed binary as its `opt/<formula>` path
+  instead of its versioned `Cellar` path. Homebrew keeps the real file at
+  `<prefix>/Cellar/<formula>/<version>/` and `brew upgrade` deletes that
+  directory. On Linux `current_exe()` reads `/proc/self/exe`, which always
+  resolves symlinks, so a binary launched through `<prefix>/bin` or
+  `<prefix>/opt` still wrote its Cellar path, and every client it configured
+  failed to start the server after the next upgrade. On macOS the launch path
+  is usually kept, but a binary run from its Cellar path directly had the same
+  problem. `ServerEntry::command()` now rewrites
+  `<prefix>/Cellar/<formula>/<version>/<rest>` to `<prefix>/opt/<formula>/<rest>`
+  for any prefix, only when that path exists and resolves to the running binary;
+  anything else is written exactly as before.
+- An entry 0.7.4 wrote with a Cellar path is reported as outdated
+  (`InstallStatus::NeedsUpdate`), so re-running `install` rewrites it to the
+  `opt` path. `uninstall` removes it by name as it always did.
+
 ## 0.7.4
 
 Fixes from the 2026-11-06 snapshot review (`docs/reviews/2026-11-06-main-snapshot.md`),
