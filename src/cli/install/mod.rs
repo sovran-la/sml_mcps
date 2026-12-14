@@ -179,8 +179,8 @@ impl ServerEntry {
         self
     }
 
-    /// The command a client should run: the absolute path of the running
-    /// binary, or a Homebrew one's `opt/<formula>` path, which survives upgrades.
+    /// The command a client should run: the running binary's absolute path, or
+    /// for one inside a Homebrew `Cellar`, the `opt/<formula>` link to it.
     ///
     /// A config always names the thing that wrote it, which is why
     /// [`InstallStatus::NeedsUpdate`] exists and why `install` is worth

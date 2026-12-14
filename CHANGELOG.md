@@ -5,8 +5,11 @@ and fixes increment the last component; breaking changes increment the middle.
 
 ## 0.7.5
 
-- `install` writes a Homebrew-installed binary as its `opt/<formula>` path
-  instead of its versioned `Cellar` path. Homebrew keeps the real file at
+- When the running binary's path is inside a Homebrew `Cellar` (always so on
+  Linux; on macOS only when launched by that path), `install` writes it as
+  `<prefix>/opt/<formula>/...` instead, provided that link resolves to it. A
+  macOS launch through `<prefix>/bin` already writes that stable path,
+  unchanged. Homebrew keeps the real file at
   `<prefix>/Cellar/<formula>/<version>/` and `brew upgrade` deletes that
   directory. On Linux `current_exe()` reads `/proc/self/exe`, which always
   resolves symlinks, so a binary launched through `<prefix>/bin` or
