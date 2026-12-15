@@ -202,3 +202,27 @@ code.
   was also mutated independently (clear_socket without the claim; the claim
   dropped after bind instead of held for life) and each mutant was killed by a
   named test.
+
+## What graceful draining changed about rule 1 (0.7.6)
+
+Rule 1 said a daemon holds the claim "until it has stopped serving and
+unlinked its own socket". Since 0.7.6 a daemon told to stop drains: it keeps
+serving the connections it already has until each is idle, and only then
+exits. Holding the claim for all of that would keep a successor out for as
+long as the slowest call takes, which is the opposite of what an upgrade
+wants. So rule 1 now reads:
+
+1. A daemon takes the claim *before* it probes, deletes, or binds anything at
+   the socket path, and holds it until it has **stopped accepting** and given
+   up everything it owns at the path, in this order: unlinked its socket,
+   closed every listener (turning away anything left in a backlog, and giving
+   any TCP port back), run the application's drain hook, and removed its PID
+   file and identity record. Then it releases the claim, and only then does it
+   serve its remaining connections to their idle points and exit.
+
+What rule 1 protected is unchanged. Every removal a daemon makes happens
+before it drops the claim, and none happens after, so a successor - which
+cannot bind before the claim is free - never has its socket, PID file,
+identity record or claim touched by the daemon it replaced. The end-to-end
+test `the_old_daemon_leaves_its_successor_alone` pins that with a real
+successor.

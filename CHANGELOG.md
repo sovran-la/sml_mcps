@@ -12,15 +12,24 @@ session has to reconnect for it. All additions; nothing existing changes shape.
 
 - A daemon now stops by draining, whatever stops it: SIGTERM or SIGINT, a
   `stop_daemon` request, or idle exit. It stops accepting, unlinks its socket,
-  runs the new `on_drain` hook (`DaemonOptions::on_drain`,
-  `UnixServer::on_drain`), removes its PID file and releases its claim - after
-  which a successor can bind - then lets each open connection finish its
-  in-flight requests (including ones waiting on an elicitation, and running
-  tasks), closes it at its next idle point, and exits with the last one. There
-  is no deadline; a second signal still terminates (0.7.4's N6). Before, the
-  first SIGTERM ended the accept loop and the process exited with connections
-  mid-request. The old and new daemons overlap; `on_drain` is where to flush
-  state the successor reads.
+  closes every listener, runs the new `on_drain` hook
+  (`DaemonOptions::on_drain`, `UnixServer::on_drain`), removes its PID file and
+  releases its claim - after which a successor can bind - then lets each open
+  connection finish its in-flight requests (including ones waiting on an
+  elicitation, running tasks, and finished tasks whose result the client has
+  not fetched yet, until that result's TTL expires), closes it at its next idle
+  point once the path is released, and exits with the last one. There is no
+  deadline. Before, the first SIGTERM ended the accept loop and the process
+  exited with connections mid-request. The old and new daemons overlap;
+  `on_drain` is where to flush state the successor reads.
+- Once a drain is under way, whatever began it, the next SIGTERM or SIGINT
+  terminates: a second signal still does (0.7.4's N6), and after a `stop` or
+  idle exit so does the first, since it is the second request to stop.
+- `Listener::close`, with a default that does nothing: a draining daemon calls
+  it on every listener at release, so a successor can bind the same address
+  while the old daemon finishes. `TcpSocketListener` gives its port back
+  there. A hand-written listener that keeps the default keeps its address
+  until the daemon exits, as before.
 - The daemon's exit no longer removes anything: its PID file, socket and claim
   are released at the start of the drain, under the claim, so a successor's
   files are never touched.
@@ -39,7 +48,10 @@ session has to reconnect for it. All additions; nothing existing changes shape.
   executable was replaced on disk, or that a newer executable at another path
   is now starting. Files are compared, not version strings or paths, so a
   same-version rebuild counts and a Homebrew `opt` and `Cellar` path to one
-  file do not. A daemon that cannot be asked is used as before.
+  file do not. A daemon that cannot be asked is used as before. The drain
+  request names the daemon that was judged, by process id, and a daemon that
+  is not that one refuses it, so two shims starting together after an
+  upgrade replace the old daemon once.
 - The `serve_daemon` shim relaunches its daemon through the Homebrew `opt`
   path when it was started through the `Cellar` path, as `install` already
   writes it.
@@ -74,7 +86,8 @@ session has to reconnect for it. All additions; nothing existing changes shape.
 ### Example
 
 - `examples/graceful_upgrade.rs`: a counter carried across a restart through
-  `on_drain`, with a long call and an elicitation to drain around.
+  `on_drain`, with a long call and an elicitation to drain around, and a TCP
+  listener when `GRACEFUL_UPGRADE_TCP` is set.
 
 ## 0.7.5
 

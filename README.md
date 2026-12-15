@@ -227,14 +227,21 @@ and none of them kills anything.
 
 **A daemon stops by draining.** On SIGTERM or SIGINT, on a `stop_daemon`
 request, and on idle exit alike, it stops accepting, unlinks its socket file,
-runs your `on_drain` hook, removes its PID file and identity record, and
-releases its claim on the path - after which a successor can bind there. Then
-it lets every connection it already has finish what it is doing (a tool call
-in progress, one waiting on an elicitation, a running task), closes each at its
-next idle point, and exits when the last has gone. There is no deadline; a
-second SIGTERM terminates. So the old and new daemons overlap: anything they
-both write must tolerate that, and `on_drain` is the place to flush state the
-successor reads.
+closes every listener (so a TCP port is free for a successor too), runs your
+`on_drain` hook, removes its PID file and identity record, and releases its
+claim on the path - after which a successor can bind there. Then it lets every
+connection it already has finish what it is doing (a tool call in progress, one
+waiting on an elicitation, a running task, a finished task whose result the
+client has not fetched yet - for as long as that result's TTL keeps it), closes
+each at its next idle point, and exits when the last has gone. No connection is
+closed before the path is released, so a shim sent away always finds it free.
+There is no deadline. Once a drain is under way, whatever began it, the next
+SIGTERM or SIGINT terminates: after a signal that is the second one, and after
+a `stop` the first. So the old and new daemons overlap: anything they both
+write must tolerate that, and `on_drain` is the place to flush state the
+successor reads. Keep it quick: a session *starting* while it runs waits out
+the shim's two-second startup grace, and fails to start if the hook is still
+running then.
 
 ```rust
 DaemonOptions::new(socket_path)
@@ -262,6 +269,9 @@ strings or paths: a rebuild with the same version is still a new binary, and a
 Homebrew binary reached through its `opt` link and its `Cellar` path is one
 file, so the check does not flap between them. A reconnect never replaces a
 daemon, so two builds sharing a socket cannot take turns replacing each other.
+The shim's drain request names the daemon it judged, by process id, and any
+other daemon refuses it - so when two shims start together after an upgrade,
+the second does not drain the daemon the first one just started.
 
 **Sessions carry on.** A shim run through `Bridge::run_reconnecting` (which
 `serve_daemon`'s shim is) reconnects when its daemon closes the connection,
@@ -339,9 +349,9 @@ runs tools as the daemon's user. Bind it somewhere only people you already trust
 can reach.
 
 **For anything else — mTLS included — implement `Listener` yourself.** It has
-three methods, and `accept` hands back a `Box<dyn Transport>`, so whatever the
-connection needs before it can carry messages happens on your side of the seam.
-sml_mcps carries no TLS dependency and never learns of one:
+three required methods, and `accept` hands back a `Box<dyn Transport>`, so
+whatever the connection needs before it can carry messages happens on your side
+of the seam. sml_mcps carries no TLS dependency and never learns of one:
 
 ```rust
 use sml_mcps::{Listener, StreamTransport, Transport};
@@ -373,6 +383,15 @@ impl Listener for MtlsListener {
     fn describe(&self) -> String { format!("mtls://{}", self.addr) }
 }
 ```
+
+A fourth, `close`, should give the address back. A draining daemon calls it on
+every listener when it releases its socket path, so a successor can listen on
+the same address while the old daemon finishes its calls. The default does
+nothing, which keeps the address until the old daemon exits - fine for an
+address nothing else wants, but a successor binding the same port fails to
+start until then. Hold the listening socket in a `Mutex<Option<TcpListener>>`
+and drop it in `close`, as `TcpSocketListener` does. The daemon never calls
+`accept` or `wake` again after `close`.
 
 `StreamTransport` wraps anything `Read + Write + Send` in the same
 newline-delimited JSON-RPC framing. It is honest about what an opaque stream
