@@ -132,3 +132,29 @@ fn a_drain_request_whose_pid_is_not_a_pid_drains_nothing() {
         );
     }
 }
+
+#[test]
+fn a_drain_request_after_another_message_is_just_a_request() {
+    // `stop` sends it first on a connection of its own. One arriving later
+    // came from a session - an MCP client behind a shim - and a session's
+    // client does not get to stop the daemon under everyone else.
+    let shared = shared();
+    let ctl = Arc::new(DaemonCtl::new(shared.clone(), Vec::new()));
+    let (mut daemon, mut client) = pair(&shared, None, Some(ctl));
+
+    let init = JsonRpcMessage::request(1, "initialize", None);
+    client.write(&init).unwrap();
+    assert_eq!(daemon.read().unwrap(), init);
+
+    let ask = JsonRpcMessage::request("stop", DRAIN_METHOD, None);
+    client.write(&ask).unwrap();
+    // Released up front, so a request that were honoured would be answered,
+    // and the connection ended, at once rather than hang the test.
+    mark_released(&shared);
+    assert_eq!(
+        daemon.read().unwrap(),
+        ask,
+        "handed to the server, which answers it as the unknown method it is"
+    );
+    assert!(!shutdown_requested(&shared), "and nothing drains");
+}

@@ -38,8 +38,9 @@ session has to reconnect for it. All additions; nothing existing changes shape.
   are released at the start of the drain, under the claim, so a successor's
   files are never touched.
 - `stop_daemon(socket_path) -> StopOutcome` asks a daemon to drain over its
-  own socket (an `sml_mcps/drain` request, answered only on the Unix socket)
-  and returns once the path is released. It never signals a process, so a
+  own socket (an `sml_mcps/drain` request, honoured only as the first message
+  on a Unix-socket connection, so a client behind a shim cannot send it) and
+  returns once the path is released. It never signals a process, so a
   stale PID file cannot get an unrelated process killed. A daemon from an
   earlier version answers `Unsupported` and is left running.
 

@@ -23,8 +23,9 @@
 //! leaves - this layer has no way to interrupt it.
 //!
 //! The same wrapper answers the daemon's one control request,
-//! [`DRAIN_METHOD`], on connections that arrived over the daemon's own Unix
-//! socket. See [`crate::transport::control`].
+//! [`DRAIN_METHOD`], when it is the first message on a connection that
+//! arrived over the daemon's own Unix socket. See
+//! [`crate::transport::control`].
 //!
 //! [`Listener`]: crate::Listener
 
@@ -60,6 +61,9 @@ pub(crate) struct DrainTransport {
     tasks: Option<Arc<TaskStore>>,
     /// Present on connections that may ask the daemon to drain.
     control: Option<Arc<DaemonCtl>>,
+    /// Whether no message has been read yet: a drain request is honoured
+    /// only as a connection's first.
+    first: bool,
     /// The deadline the server asked for, as opposed to our slices.
     caller_timeout: Option<Duration>,
     /// Whether `inner` honours deadlines at all.
@@ -80,6 +84,7 @@ impl DrainTransport {
             shared,
             tasks,
             control,
+            first: true,
             caller_timeout: None,
             slices,
         }
@@ -179,7 +184,9 @@ impl Transport for DrainTransport {
             self.inner.read()
         }?;
 
-        if let (Some(ctl), JsonRpcMessage::Request(request)) = (self.control.clone(), &message)
+        let first = std::mem::replace(&mut self.first, false);
+        if let (true, Some(ctl), JsonRpcMessage::Request(request)) =
+            (first, self.control.clone(), &message)
             && request.method == DRAIN_METHOD
         {
             return self.answer_drain(&ctl, request);
