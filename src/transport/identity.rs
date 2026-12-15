@@ -15,7 +15,8 @@
 //! same one, so they agree and never fight. The version and the path are
 //! recorded too, for people reading the file, but neither decides anything.
 //!
-//! The decision is [`judge`]. A daemon is replaced when
+//! The decision is [`judge`], reached through [`assess`]. A daemon is
+//! replaced when
 //!
 //! - the file it was started from has changed or gone from disk (a rebuild,
 //!   `cargo install` over it, a `brew upgrade` that removed its keg), or
@@ -168,18 +169,23 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Should the daemon behind `socket_path` give way to `daemon_bin`?
+/// Should the daemon behind `socket_path` give way to `daemon_bin`? And
+/// which process is it?
 ///
-/// Reads the daemon's record and stats both files. `Current` whenever any of
-/// that is missing: no record (a daemon from before records existed, or none
-/// at all), or a binary that cannot be found.
-pub(crate) fn verdict_for(socket_path: &Path, daemon_bin: &str) -> Verdict {
-    let Some(daemon) = DaemonIdentity::read(&identity_path_for(socket_path)) else {
-        return Verdict::Current;
-    };
+/// Reads the daemon's record and stats both files. Both answers come from
+/// the same read of the record, so whatever is done about the verdict can be
+/// aimed at exactly the daemon it was reached about.
+///
+/// `None` with no record (a daemon from before records existed, or none at
+/// all); [`Verdict::Current`] when a binary cannot be found.
+pub(crate) fn assess(socket_path: &Path, daemon_bin: &str) -> Option<(Verdict, u32)> {
+    let daemon = DaemonIdentity::read(&identity_path_for(socket_path))?;
     let on_disk = FileIdentity::of(&daemon.exe);
     let target = resolve_program(daemon_bin).and_then(|bin| FileIdentity::of(&bin));
-    judge(&daemon, on_disk.as_ref(), target.as_ref())
+    Some((
+        judge(&daemon, on_disk.as_ref(), target.as_ref()),
+        daemon.pid,
+    ))
 }
 
 #[cfg(test)]

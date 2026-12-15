@@ -188,3 +188,57 @@ fn a_socket_belonging_to_someone_else_is_refused() {
     let error = stop_daemon("/").unwrap_err();
     assert!(error.to_string().contains("another user"), "{error}");
 }
+
+#[test]
+fn naming_the_daemon_that_answers_stops_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = socket_in(&dir);
+    let daemon = serve(&socket);
+
+    assert_eq!(
+        stop_daemon_if(&socket, std::process::id(), STOP_TIMEOUT).unwrap(),
+        Some(StopOutcome::Stopped {
+            pid: std::process::id()
+        })
+    );
+    assert!(!socket.exists());
+    daemon.join().unwrap().unwrap();
+}
+
+#[test]
+fn naming_another_daemon_leaves_the_one_that_answers_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = socket_in(&dir);
+    let daemon = serve(&socket);
+
+    assert_eq!(
+        stop_daemon_if(&socket, std::process::id().wrapping_add(1), STOP_TIMEOUT).unwrap(),
+        None,
+        "another daemon answered: nothing was stopped"
+    );
+    assert!(socket.exists(), "still serving");
+    assert!(UnixTransport::connect(&socket).is_ok());
+
+    assert!(matches!(
+        stop_daemon(&socket).unwrap(),
+        StopOutcome::Stopped { .. }
+    ));
+    daemon.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_refusal_naming_nobody_is_not_mistaken_for_another_daemon() {
+    // `stop` names nobody, so an answer saying "not me" can only be a daemon
+    // that refused - which `stop` reports as it reports any refusal.
+    let dir = tempfile::tempdir().unwrap();
+    let socket = socket_in(&dir);
+    let odd = fake(&socket, |mut t| {
+        let JsonRpcMessage::Request(r) = t.read().unwrap() else {
+            panic!("expected a request");
+        };
+        t.write(&not_this_daemon(r.id)).unwrap();
+    });
+
+    assert_eq!(stop_daemon(&socket).unwrap(), StopOutcome::Unsupported);
+    odd.join().unwrap();
+}

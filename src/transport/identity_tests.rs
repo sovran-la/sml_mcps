@@ -220,16 +220,13 @@ fn a_bare_program_name_is_found_on_path_like_exec_would() {
 }
 
 #[test]
-fn verdict_for_a_socket_with_no_record_is_current() {
+fn a_socket_with_no_record_has_nothing_to_assess() {
     let dir = tempfile::tempdir().unwrap();
-    assert_eq!(
-        verdict_for(&dir.path().join("server.sock"), "/bin/sh"),
-        Verdict::Current
-    );
+    assert_eq!(assess(&dir.path().join("server.sock"), "/bin/sh"), None);
 }
 
 #[test]
-fn verdict_for_reads_the_record_and_both_files() {
+fn assess_reads_the_record_and_both_files() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("server.sock");
     let old = dir.path().join("old");
@@ -243,11 +240,15 @@ fn verdict_for_reads_the_record_and_both_files() {
     record.write(&identity_path_for(&socket)).unwrap();
 
     let same = old.to_str().unwrap();
-    assert_eq!(verdict_for(&socket, same), Verdict::Current);
+    assert_eq!(
+        assess(&socket, same),
+        Some((Verdict::Current, record.pid)),
+        "the verdict, and the daemon it is about"
+    );
 
     // Replace the daemon's file the way an installer does: a new inode.
     let staged = dir.path().join("staged");
     std::fs::write(&staged, "v2, longer").unwrap();
     std::fs::rename(&staged, &old).unwrap();
-    assert_eq!(verdict_for(&socket, same), Verdict::Replaced);
+    assert_eq!(assess(&socket, same), Some((Verdict::Replaced, record.pid)));
 }

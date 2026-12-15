@@ -57,3 +57,77 @@ fn a_drain_request_on_a_connection_without_control_is_just_a_request() {
     assert_eq!(daemon.read().unwrap(), ask);
     assert!(!shutdown_requested(&shared));
 }
+
+/// Send a drain request with `params` over a connection with control, and
+/// hand back the answer and whether the daemon started draining.
+fn ask(params: serde_json::Value) -> (JsonRpcMessage, bool, Result<JsonRpcMessage>) {
+    let shared = shared();
+    let ctl = Arc::new(DaemonCtl::new(shared.clone(), Vec::new()));
+    let (mut daemon, mut client) = pair(&shared, None, Some(ctl));
+
+    client
+        .write(&JsonRpcMessage::request("stop", DRAIN_METHOD, Some(params)))
+        .unwrap();
+    // Released up front, so a request that is honoured is answered at once.
+    mark_released(&shared);
+    let served = daemon.read();
+    let answer = client.read().unwrap();
+    (answer, shutdown_requested(&shared), served)
+}
+
+#[test]
+fn a_drain_request_naming_another_process_drains_nothing() {
+    // A shim that judged one daemon stale must not drain the daemon that
+    // replaced it in the meantime.
+    let other = std::process::id().wrapping_add(1);
+    let (answer, draining, served) = ask(serde_json::json!({ "pid": other }));
+
+    assert!(!draining, "the daemon must not start draining");
+    let JsonRpcMessage::Response(answer) = answer else {
+        panic!("expected an answer");
+    };
+    let error = answer.error.expect("a refusal");
+    let data = error.data.unwrap();
+    assert_eq!(data["reason"], crate::transport::control::NOT_THIS_DAEMON);
+    assert_eq!(data["pid"], std::process::id());
+    assert!(
+        matches!(served, Err(McpError::TransportClosed)),
+        "the asking connection is closed, not handed to the server"
+    );
+}
+
+#[test]
+fn a_drain_request_naming_this_process_drains_it() {
+    let (answer, draining, _) = ask(serde_json::json!({ "pid": std::process::id() }));
+
+    assert!(draining);
+    let JsonRpcMessage::Response(answer) = answer else {
+        panic!("expected an answer");
+    };
+    assert_eq!(answer.result.unwrap()["released"], true);
+}
+
+#[test]
+fn a_drain_request_naming_no_process_drains_whoever_answers() {
+    // What `stop` sends.
+    let (_, draining, _) = ask(serde_json::json!({}));
+    assert!(draining);
+}
+
+#[test]
+fn a_drain_request_whose_pid_is_not_a_pid_drains_nothing() {
+    // It meant some daemon, and cannot say which.
+    for bad in [
+        serde_json::json!({ "pid": "123" }),
+        serde_json::json!({ "pid": -1 }),
+        serde_json::json!({ "pid": u64::MAX }),
+        serde_json::json!({ "pid": null }),
+    ] {
+        let (answer, draining, _) = ask(bad.clone());
+        assert!(!draining, "{bad}");
+        assert!(
+            matches!(answer, JsonRpcMessage::Response(ref r) if r.error.is_some()),
+            "{bad}"
+        );
+    }
+}

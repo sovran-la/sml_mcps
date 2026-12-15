@@ -30,9 +30,9 @@
 
 use crate::tasks::TaskStore;
 use crate::transport::Transport;
-use crate::transport::control::{DRAIN_METHOD, DaemonCtl};
+use crate::transport::control::{DRAIN_METHOD, DaemonCtl, named_pid, not_this_daemon};
 use crate::transport::daemon_state::{Shared, released};
-use crate::types::{JsonRpcMessage, McpError, RequestId, Result};
+use crate::types::{JsonRpcMessage, JsonRpcRequest, McpError, RequestId, Result};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -192,7 +192,25 @@ impl DrainTransport {
 
     /// Answer a drain request: start the drain, wait until the socket path is
     /// free for a successor, then say so and end this connection.
-    fn answer_drain(&mut self, ctl: &DaemonCtl, id: RequestId) -> Result<JsonRpcMessage> {
+    ///
+    /// A request naming another process is refused, and drains nothing: it
+    /// was meant for a daemon that has already been replaced by this one.
+    fn answer_drain(
+        &mut self,
+        ctl: &DaemonCtl,
+        request: &JsonRpcRequest,
+    ) -> Result<JsonRpcMessage> {
+        let id = request.id.clone();
+        match named_pid(request) {
+            Ok(None) => {}
+            Ok(Some(pid)) if pid == std::process::id() => {}
+            _ => {
+                // Best-effort, as below.
+                let _ = self.inner.write(&not_this_daemon(id));
+                return Err(McpError::TransportClosed);
+            }
+        }
+
         ctl.request_drain();
         ctl.wait_released();
         let answer = JsonRpcMessage::response(
@@ -221,7 +239,7 @@ impl Transport for DrainTransport {
         if let (Some(ctl), JsonRpcMessage::Request(request)) = (self.control.clone(), &message)
             && request.method == DRAIN_METHOD
         {
-            return self.answer_drain(&ctl, request.id.clone());
+            return self.answer_drain(&ctl, request);
         }
 
         with_ledger(&self.ledger, |l| l.inbound(&message));

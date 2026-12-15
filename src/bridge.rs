@@ -414,19 +414,16 @@ fn connect_or_start(
         let stale = replace_stale
             .then(|| upgrade::out_of_date(socket_path, daemon_bin))
             .flatten();
-        let Some(why) = stale else {
+        let Some(stale) = stale else {
             return Ok(t);
         };
         // Our connection would hold the drain open no longer than its first
         // idle moment, but there is no reason to keep it at all.
         drop(t);
-        if !upgrade::retire(socket_path, why) {
-            // Out of date, but not ours to stop: use it.
-            if let Ok(t) = UnixTransport::connect(socket_path) {
-                return Ok(t);
-            }
-        }
-        // Retired, and its path released: start the new one below.
+        upgrade::retire(socket_path, &stale);
+        // Whatever came of that, carry on below: a daemon still listening -
+        // one too old to stop, or the successor another shim just started -
+        // is connected to there, and a released path gets the new daemon.
     }
 
     let pid_path = pid_path_for(socket_path);

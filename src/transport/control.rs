@@ -19,11 +19,18 @@
 //! The request is honoured only on connections that arrived over the daemon's
 //! Unix socket, never over its extra listeners: a TCP client may be allowed to
 //! call tools without being allowed to stop the daemon.
+//!
+//! A request may also name the daemon it means, by process id. One that
+//! names another is refused, and nothing is drained. That is how a shim
+//! replacing an out-of-date daemon stops only the daemon it judged: the
+//! verdict was reached on one daemon's identity record, and by the time the
+//! request lands another shim may already have replaced that daemon with a
+//! current one. `stop` names nobody, and drains whatever answers.
 
 use crate::socket::owned_by_current_user;
 use crate::transport::daemon_state::{Listeners, Shared, request_shutdown, wait_released};
 use crate::transport::{Transport, UnixTransport};
-use crate::types::{JsonRpcMessage, McpError, RequestId, Result};
+use crate::types::{JsonRpcError, JsonRpcMessage, JsonRpcRequest, McpError, RequestId, Result};
 use std::path::Path;
 use std::time::Duration;
 
@@ -34,6 +41,38 @@ pub(crate) const DRAIN_METHOD: &str = "sml_mcps/drain";
 
 /// The id [`stop_daemon`] sends its request with.
 const DRAIN_ID: &str = "sml_mcps-drain";
+
+/// The `data.reason` of the error a daemon answers a drain request naming
+/// another process with.
+pub(crate) const NOT_THIS_DAEMON: &str = "not_this_daemon";
+
+/// The process a drain request names, if it names one.
+///
+/// `Err` for a `pid` that is present but not a process id: a request that
+/// meant one daemon and cannot say which must not drain any.
+pub(crate) fn named_pid(request: &JsonRpcRequest) -> std::result::Result<Option<u32>, ()> {
+    match request.params.as_ref().and_then(|p| p.get("pid")) {
+        None => Ok(None),
+        Some(pid) => pid
+            .as_u64()
+            .and_then(|p| u32::try_from(p).ok())
+            .map(Some)
+            .ok_or(()),
+    }
+}
+
+/// The answer to a drain request that names another process.
+pub(crate) fn not_this_daemon(id: RequestId) -> JsonRpcMessage {
+    JsonRpcMessage::error(
+        id,
+        JsonRpcError::invalid_params("the drain request names another daemon").with_data(
+            serde_json::json!({
+                "reason": NOT_THIS_DAEMON,
+                "pid": std::process::id(),
+            }),
+        ),
+    )
+}
 
 /// How long [`stop_daemon`] waits for the daemon to give up its socket path.
 ///
@@ -106,8 +145,35 @@ pub fn stop_daemon(socket_path: impl AsRef<Path>) -> Result<StopOutcome> {
     stop_daemon_within(socket_path.as_ref(), STOP_TIMEOUT)
 }
 
-/// [`stop_daemon`] with the wait supplied, for the shim and for tests.
+/// [`stop_daemon`] with the wait supplied, for tests.
 pub(crate) fn stop_daemon_within(socket_path: &Path, timeout: Duration) -> Result<StopOutcome> {
+    match ask_to_drain(socket_path, timeout, None)? {
+        Some(outcome) => Ok(outcome),
+        // Only a request that names a daemon can be told it named another;
+        // a daemon that says so anyway has refused, as an old one does.
+        None => Ok(StopOutcome::Unsupported),
+    }
+}
+
+/// Ask the daemon on `socket_path` to drain only if it is process `pid`.
+///
+/// `None` when the daemon answering is another one: it was left alone, and
+/// whoever asked should use it. Otherwise as [`stop_daemon`].
+pub(crate) fn stop_daemon_if(
+    socket_path: &Path,
+    pid: u32,
+    timeout: Duration,
+) -> Result<Option<StopOutcome>> {
+    ask_to_drain(socket_path, timeout, Some(pid))
+}
+
+/// Send the drain request, naming `pid` if given. `None` when the daemon
+/// answered that it is not `pid`.
+fn ask_to_drain(
+    socket_path: &Path,
+    timeout: Duration,
+    pid: Option<u32>,
+) -> Result<Option<StopOutcome>> {
     if owned_by_current_user(socket_path) == Some(false) {
         return Err(McpError::Internal(format!(
             "socket {} belongs to another user - refusing to connect",
@@ -116,16 +182,17 @@ pub(crate) fn stop_daemon_within(socket_path: &Path, timeout: Duration) -> Resul
     }
 
     let Ok(mut daemon) = UnixTransport::connect(socket_path) else {
-        return Ok(StopOutcome::NotRunning);
+        return Ok(Some(StopOutcome::NotRunning));
     };
 
     // Before the write: macOS will not set a timeout on a socket whose peer
     // has already closed, and an old daemon may answer and close at once. If
     // it cannot be set, the peer is gone and the read below will not block.
     let _ = daemon.set_read_timeout(Some(timeout));
-    let request = JsonRpcMessage::request(DRAIN_ID, DRAIN_METHOD, None);
+    let params = pid.map(|pid| serde_json::json!({ "pid": pid }));
+    let request = JsonRpcMessage::request(DRAIN_ID, DRAIN_METHOD, params);
     if daemon.write(&request).is_err() {
-        return closed_without_answer(socket_path);
+        return closed_without_answer(socket_path).map(Some);
     }
 
     loop {
@@ -133,21 +200,29 @@ pub(crate) fn stop_daemon_within(socket_path: &Path, timeout: Duration) -> Resul
             Ok(JsonRpcMessage::Response(response))
                 if response.id == RequestId::String(DRAIN_ID.into()) =>
             {
-                if response.error.is_some() {
-                    return Ok(StopOutcome::Unsupported);
+                if let Some(error) = &response.error {
+                    let elsewhere = error
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("reason"))
+                        .is_some_and(|r| r == NOT_THIS_DAEMON);
+                    if elsewhere && pid.is_some() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(StopOutcome::Unsupported));
                 }
-                let pid = response
+                let stopped = response
                     .result
                     .as_ref()
                     .and_then(|r| r.get("pid"))
                     .and_then(|p| p.as_u64())
                     .and_then(|p| u32::try_from(p).ok())
                     .unwrap_or(0);
-                return Ok(StopOutcome::Stopped { pid });
+                return Ok(Some(StopOutcome::Stopped { pid: stopped }));
             }
             // Nothing else is ours to read; a daemon has no reason to send it.
             Ok(_) => continue,
-            Err(McpError::TransportClosed) => return closed_without_answer(socket_path),
+            Err(McpError::TransportClosed) => return closed_without_answer(socket_path).map(Some),
             Err(McpError::Timeout(_)) => {
                 return Err(McpError::Timeout(format!(
                     "the daemon on {} did not release its socket within {:?}",
