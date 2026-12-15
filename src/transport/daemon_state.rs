@@ -16,7 +16,11 @@
 use crate::transport::Listener;
 use crate::types::{McpError, Result};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+
+mod idle;
+mod knock;
+pub(crate) use idle::idle_watcher;
+pub(crate) use knock::{close_listeners, flag_shutdown, request_shutdown, wake_listeners};
 
 /// Asks the application whether it still has work in hand.
 ///
@@ -24,6 +28,11 @@ use std::time::Duration;
 /// watcher runs on its own thread and the daemon holds one of these across
 /// both.
 pub(crate) type BusyCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The application's last word before the daemon gives up its socket path.
+///
+/// See [`UnixServer::on_drain`](crate::UnixServer::on_drain).
+pub(crate) type DrainHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Connection bookkeeping, shared by every accept loop and both watchers.
 pub(crate) type Shared = Arc<(Mutex<ConnState>, Condvar)>;
@@ -45,7 +54,19 @@ pub(crate) struct ConnState {
     /// "a new client arrived and left during my timeout window".
     pub(crate) generation: u64,
     /// Set when the server should stop accepting and exit.
+    ///
+    /// Exit is a drain: connections already being served carry on until each
+    /// is idle (see [`DrainTransport`](crate::transport::drain::DrainTransport)),
+    /// and the daemon leaves when the last of them has gone.
     pub(crate) shutdown: bool,
+    /// Set once the daemon has given up its socket path: the socket file and
+    /// PID file are gone and the claim is released, so a successor may bind.
+    pub(crate) released: bool,
+    /// Set when the daemon starts closing its listeners: no knock starts
+    /// after this (see [`close_listeners`]).
+    pub(crate) closing: bool,
+    /// Knocks under way - threads inside some listener's `wake`.
+    pub(crate) knocking: usize,
 }
 
 /// What became of a connection that has just been accepted.
@@ -123,37 +144,6 @@ impl Drop for ActiveGuard {
     }
 }
 
-/// Ask the daemon to stop, and unpark anything waiting for a client.
-///
-/// The signal watcher and the accept loops on their way out go through here,
-/// and the idle watcher raises the same flag through [`ConnState::idle_out`]
-/// and knocks through the same [`wake_listeners`], so "stop the daemon" is
-/// one code path that knows about every listener rather than three that each
-/// know about the socket path.
-///
-/// The flag goes up before the knocking, so a connection a `wake` produces is
-/// refused by the accept loop rather than served.
-pub(crate) fn request_shutdown(shared: &Shared, listeners: &[Arc<dyn Listener>]) {
-    {
-        let (lock, cv) = &**shared;
-        if let Ok(mut state) = lock.lock() {
-            state.shutdown = true;
-            cv.notify_all();
-        }
-    }
-
-    wake_listeners(listeners);
-}
-
-/// Unpark every listener's `accept`, with the state lock released: a `wake`
-/// is a connection the accept loop has to take that lock to refuse. One
-/// listener that cannot be woken does not stop the others.
-fn wake_listeners(listeners: &[Arc<dyn Listener>]) {
-    for listener in listeners {
-        let _ = listener.wake();
-    }
-}
-
 /// Every listener, as one line for the daemon's startup message.
 pub(crate) fn describe(listeners: &[Arc<dyn Listener>]) -> String {
     listeners
@@ -196,83 +186,58 @@ pub(crate) fn shutdown_requested(shared: &Shared) -> bool {
     lock.lock().map(|state| state.shutdown).unwrap_or(true)
 }
 
-/// Idle watcher thread. Sleeps until the daemon has been idle (zero
-/// connections) for `timeout`, then requests shutdown and wakes the listeners.
-/// A new connection arriving during the window cancels the countdown, and so
-/// does a `busy` that answers `true`.
-pub(crate) fn idle_watcher(
-    shared: Shared,
-    timeout: Duration,
-    listeners: Listeners,
-    busy: Option<BusyCheck>,
-) {
-    let (lock, cv) = &*shared;
-    loop {
-        let mut state = match lock.lock() {
+/// Whether the socket path has been given up, so a successor may bind it.
+///
+/// A poisoned lock answers "yes", for the same reason
+/// [`shutdown_requested`] does.
+pub(crate) fn released(shared: &Shared) -> bool {
+    let (lock, _) = &**shared;
+    lock.lock().map(|state| state.released).unwrap_or(true)
+}
+
+/// Record that the socket path has been given up, and wake anyone waiting
+/// for that - the connection that asked for the drain, which answers only
+/// once a successor could bind.
+pub(crate) fn mark_released(shared: &Shared) {
+    let (lock, cv) = &**shared;
+    if let Ok(mut state) = lock.lock() {
+        state.released = true;
+        cv.notify_all();
+    }
+}
+
+/// Block until [`mark_released`] has been called.
+///
+/// A poisoned lock ends the wait: nothing will ever be able to set the flag.
+pub(crate) fn wait_released(shared: &Shared) {
+    let (lock, cv) = &**shared;
+    let Ok(mut state) = lock.lock() else {
+        return;
+    };
+    while !state.released {
+        state = match cv.wait(state) {
             Ok(g) => g,
             Err(_) => return,
         };
+    }
+}
 
-        // Wait until idle (or shutdown).
-        while state.active > 0 && !state.shutdown {
-            state = match cv.wait(state) {
-                Ok(g) => g,
-                Err(_) => return,
-            };
-        }
-        if state.shutdown {
-            return;
-        }
-
-        // Idle now. Remember the generation, then wait out the timeout. If a
-        // connection arrives it bumps `generation` and notifies, waking us early.
-        let gen_at_idle = state.generation;
-        let (mut state, res) = match cv.wait_timeout(state, timeout) {
-            Ok(pair) => pair,
+/// Block until every connection has finished.
+///
+/// No deadline, by design: a drain lets each connection finish what it is
+/// doing, and [`ActiveGuard`] is what tells us it has. A daemon that must go
+/// sooner is sent SIGTERM, which terminates it once a drain is under way (see
+/// [`SignalGuard::draining`](crate::transport::signals::SignalGuard::draining)).
+pub(crate) fn wait_for_connections(shared: &Shared) {
+    let (lock, cv) = &**shared;
+    let Ok(mut state) = lock.lock() else {
+        return;
+    };
+    while state.active > 0 {
+        state = match cv.wait(state) {
+            Ok(g) => g,
             Err(_) => return,
         };
-
-        if state.shutdown {
-            return;
-        }
-        if !(res.timed_out() && state.active == 0 && state.generation == gen_at_idle) {
-            // Activity arrived; loop and re-evaluate from the top.
-            continue;
-        }
-
-        // Nobody has connected for the whole window. The connection count is
-        // the daemon's own measure of idleness; the application may have a
-        // better one, and this is the only moment it is asked for it.
-        if let Some(check) = busy.as_ref() {
-            // Never under our lock: it is application code, it may take locks
-            // of its own, and holding this one would stall every accept.
-            drop(state);
-            let busy_now = check();
-
-            state = match lock.lock() {
-                Ok(g) => g,
-                Err(_) => return,
-            };
-            if state.shutdown {
-                return;
-            }
-            // A veto costs another window, not the daemon.
-            if busy_now {
-                continue;
-            }
-        }
-
-        // Decided and flagged under this one guard - see `idle_out`. A client
-        // that arrived while the predicate was running, or during the window,
-        // costs another window, not the daemon.
-        if !state.idle_out(gen_at_idle) {
-            continue;
-        }
-        cv.notify_all();
-        drop(state);
-
-        wake_listeners(&listeners);
-        return;
     }
 }
 

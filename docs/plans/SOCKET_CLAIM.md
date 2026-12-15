@@ -202,3 +202,39 @@ code.
   was also mutated independently (clear_socket without the claim; the claim
   dropped after bind instead of held for life) and each mutant was killed by a
   named test.
+
+## What graceful draining changed about rule 1 (0.7.6)
+
+Rule 1 said a daemon holds the claim "until it has stopped serving and
+unlinked its own socket". Since 0.7.6 a daemon told to stop drains: it keeps
+serving the connections it already has until each is idle, and only then
+exits. Holding the claim for all of that would keep a successor out for as
+long as the slowest call takes, which is the opposite of what an upgrade
+wants. So rule 1 now reads:
+
+1. A daemon takes the claim *before* it probes, deletes, or binds anything at
+   the socket path, and holds it until it has **stopped accepting** and given
+   up everything it owns at the path, in this order: unlinked its socket,
+   closed every listener (turning away anything left in a backlog, and giving
+   any TCP port back), run the application's drain hook, and removed its PID
+   file and identity record. Then it releases the claim, and only then does it
+   serve its remaining connections to their idle points and exit.
+
+What rule 1 protected is unchanged. Every removal a daemon makes happens
+before it drops the claim, and none happens after, so a successor - which
+cannot bind before the claim is free - never has its socket, PID file,
+identity record or claim touched by the daemon it replaced. The end-to-end
+test `the_old_daemon_leaves_its_successor_alone` pins that with a real
+successor.
+
+The identity record is the one thing a daemon publishes *before* it binds:
+under the claim, nobody else can be starting, and no shim can connect before
+the bind, so every shim that connects reads the record of the daemon it
+reached - never none, and never a crashed predecessor's. A daemon that fails
+to start removes it before its claim goes, like everything else it owns.
+
+Releasing the claim unlocks the `flock` before closing its descriptor. A child
+the daemon is starting at that moment shares the descriptor's open file
+description from its fork until its `exec`, close-on-exec or not, and a bare
+close would leave the lock held until the child execs - long enough for a
+successor that was just told the path is free to be refused it.

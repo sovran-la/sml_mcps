@@ -1,6 +1,6 @@
 [package]
 name = "sml_mcps"
-version = "0.7.5"
+version = "0.7.6"
 edition = "2024"
 # 1.88, not the 1.85 edition 2024 needs: `auth` pulls jsonwebtoken -> simple_asn1
 # -> time, and a fresh resolve lands on a time that requires 1.88. The MSRV
@@ -104,6 +104,11 @@ name = "multi_listener"
 # Unix-only, no extra features needed.
 [[example]]
 name = "shim_transform"
+
+# An upgrade without dropping sessions: drain, stop, a state hand-over through
+# on_drain, and a shim that carries on. Unix-only, no extra features needed.
+[[example]]
+name = "graceful_upgrade"
 
 # install/uninstall/serve/health, plus a custom subcommand
 [[example]]

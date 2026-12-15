@@ -124,7 +124,7 @@ impl Listener for WrappedListener {
     }
 
     fn wake(&self) -> io::Result<()> {
-        TcpStream::connect(self.addr).map(|_| ())
+        TcpStream::connect_timeout(&self.addr, Duration::from_secs(1)).map(|_| ())
     }
 
     fn describe(&self) -> String {

@@ -184,10 +184,28 @@ pub(crate) fn owned_by_current_user(path: &Path) -> Option<bool> {
 /// no stale-lock state and nothing to clean up. The `.lock` file itself is
 /// never unlinked: removing it would reopen the race, because a new claimer
 /// could lock the old inode while a fresh file takes the name.
+///
+/// Dropping the claim unlocks it explicitly before closing the descriptor.
+/// Closing alone is not enough in a process that starts other programs: a
+/// child shares every open file description from its fork until its `exec`,
+/// close-on-exec or not, so for that moment the lock outlives the drop - long
+/// enough for a successor to be refused the path it was just told was free.
+/// The unlock acts on the description, so it releases the lock whoever else
+/// is briefly holding a copy. Nothing that forks without `exec` may then
+/// drop a copy of a claim its parent still means to hold; nothing in this
+/// crate does (`daemonize_fork` runs before the claim is taken).
 #[derive(Debug)]
 pub(crate) struct SocketLock {
     /// Held for the flock, never read or written; released on drop.
-    _file: File,
+    file: File,
+}
+
+impl Drop for SocketLock {
+    fn drop(&mut self) {
+        // SAFETY: `flock` reads a descriptor and a flag and touches no memory.
+        // The descriptor is still open: `file` closes after this returns.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 impl SocketLock {
@@ -213,7 +231,7 @@ impl SocketLock {
 
         // SAFETY: `flock` reads a descriptor and a flag and touches no memory.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(Self { _file: file }));
+            return Ok(Some(Self { file }));
         }
 
         let refused = std::io::Error::last_os_error();
@@ -315,6 +333,10 @@ pub(crate) mod test_support {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "socket_claim_tests.rs"]
+pub(crate) mod claim_tests;
 
 #[cfg(test)]
 mod tests {

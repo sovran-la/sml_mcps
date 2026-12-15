@@ -93,7 +93,17 @@ impl<S: SocketStream> DeadlineRead for TimedStream<S> {
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_nanos(1))
         });
-        self.stream.set_read_timeout(remaining)
+        match self.stream.set_read_timeout(remaining) {
+            // Apple's kernels refuse any socket option, `SO_RCVTIMEO`
+            // included, once both directions of the socket are shut - as they
+            // are when the peer has closed. A read on such a socket cannot
+            // block: it returns what is buffered, then end of stream. So there
+            // is no deadline to enforce, and failing here would throw away a
+            // message that has already arrived.
+            #[cfg(target_vendor = "apple")]
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+            other => other,
+        }
     }
 }
 
@@ -292,5 +302,23 @@ mod tests {
         let fits = JsonRpcMessage::request(2i64, "ping", None);
         client.write(&fits).unwrap();
         assert_eq!(server.read().unwrap(), fits);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_message_sent_before_the_peer_hung_up_is_read_under_a_deadline() {
+        // What a daemon does when it answers and leaves at once. macOS refuses
+        // `SO_RCVTIMEO` on a socket shut in both directions, even with a whole
+        // message still buffered in it; the read must not be lost to that.
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut peer = SocketTransport::try_from_stream(b).unwrap();
+        let msg = JsonRpcMessage::request(1i64, "ping", None);
+        peer.write(&msg).unwrap();
+        drop(peer);
+
+        let mut me = SocketTransport::try_from_stream(a).unwrap();
+        me.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(me.read().unwrap(), msg);
+        assert!(matches!(me.read(), Err(McpError::TransportClosed)));
     }
 }

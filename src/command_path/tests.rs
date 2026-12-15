@@ -212,4 +212,5 @@ mod on_disk;
 // Configs written by 0.7.4
 //
 
+#[cfg(feature = "cli")]
 mod upgrade;

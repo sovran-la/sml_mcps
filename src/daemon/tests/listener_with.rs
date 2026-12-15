@@ -21,14 +21,24 @@ fn tripwire(
     }
 }
 
-/// Something on `socket` that accepts one connection and hangs up - enough
-/// for the shim's fast path to connect and for its proxy loop to end.
+/// Something on `socket` that accepts one connection and closes it when the
+/// shim's client has hung up - enough for the shim's fast path to connect and
+/// for its proxy loop to end. (A daemon that hung up first would now be
+/// reconnected to, not the end of the session.)
 fn hang_up_once(socket: &Path) -> thread::JoinHandle<()> {
     let listener = UnixListener::bind(socket).unwrap();
     thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        drop(stream);
+        let mut upstream = UnixTransport::from_stream(stream);
+        while upstream.read().is_ok() {}
     })
+}
+
+/// A client for the shim that has already hung up.
+fn gone_client() -> UnixTransport {
+    let (shim_side, client_side) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(client_side);
+    UnixTransport::from_stream(shim_side)
 }
 
 fn ctx_factory() -> impl Fn(&str) -> Ctx + Send + Sync + 'static {
@@ -42,17 +52,17 @@ fn ctx_factory() -> impl Fn(&str) -> Ctx + Send + Sync + 'static {
 fn test_the_shim_never_calls_a_deferred_bind() {
     // The finding this exists for: a shim that binds the daemon's port on its
     // way past dies of `EADDRINUSE` before it reaches the daemon. Driven
-    // through `serve_daemon_from` with no mode flag. `StdioTransport` reads
-    // the test process's stdin, which is fine: the upstream hangs up first,
-    // the response pump returns, and the request pump is detached.
+    // through the dispatch with no mode flag, and a client that hangs up at
+    // once, so the session ends as soon as the shim has reached the daemon.
     let socket = temp_path("shim.sock");
     let upstream = hang_up_once(&socket);
     let called = Arc::new(AtomicBool::new(false));
 
-    let outcome = server_with_tools().serve_daemon_from(
+    let outcome = server_with_tools().serve_daemon_for(
         ["prog"],
         DaemonOptions::new(&socket).listener_with(tripwire(&called)),
         ctx_factory(),
+        gone_client,
     );
     upstream.join().unwrap();
 
@@ -72,12 +82,13 @@ fn test_the_shim_with_a_transform_never_calls_a_deferred_bind() {
     let upstream = hang_up_once(&socket);
     let called = Arc::new(AtomicBool::new(false));
 
-    let outcome = server_with_tools().serve_daemon_from(
+    let outcome = server_with_tools().serve_daemon_for(
         ["prog"],
         DaemonOptions::new(&socket)
             .listener_with(tripwire(&called))
             .shim_transform(|_| Ok(())),
         ctx_factory(),
+        gone_client,
     );
     upstream.join().unwrap();
 

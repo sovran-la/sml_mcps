@@ -111,7 +111,7 @@ fn test_a_full_pipe_drops_the_byte_rather_than_blocking_the_writer() {
     send(write_fd, QUIT);
 
     // And a full pipe still wakes the watcher, with a signal.
-    assert!(wait_for_signal(read_fd));
+    assert_eq!(wait_for_signal(read_fd), Woken::Signalled);
 
     unsafe {
         libc::close(read_fd);
@@ -120,23 +120,33 @@ fn test_a_full_pipe_drops_the_byte_rather_than_blocking_the_writer() {
 }
 
 #[test]
-fn test_the_watcher_tells_a_signal_from_a_quit_and_from_eof() {
+fn test_the_watcher_tells_a_signal_from_a_drain_a_quit_and_eof() {
     let (read_fd, write_fd) = create_signal_pipe().unwrap();
 
     send(write_fd, SIGNALLED);
-    assert!(wait_for_signal(read_fd), "a signal");
+    assert_eq!(wait_for_signal(read_fd), Woken::Signalled, "a signal");
+    send(write_fd, DRAINING);
+    assert_eq!(
+        wait_for_signal(read_fd),
+        Woken::Draining,
+        "a drain is not a signal"
+    );
     send(write_fd, QUIT);
-    assert!(!wait_for_signal(read_fd), "a quit is not a signal");
+    assert_eq!(wait_for_signal(read_fd), Woken::Quit, "nor is a quit");
     send(write_fd, b'?');
-    assert!(!wait_for_signal(read_fd), "nor is a byte nobody sends");
+    assert_eq!(
+        wait_for_signal(read_fd),
+        Woken::Quit,
+        "nor is a byte nobody sends"
+    );
 
     unsafe { libc::close(write_fd) };
-    assert!(!wait_for_signal(read_fd), "nor is EOF");
+    assert_eq!(wait_for_signal(read_fd), Woken::Quit, "nor is EOF");
 
     unsafe { libc::close(read_fd) };
     // Not `read_fd` again: in a threaded suite its number may already
     // belong to another test's descriptor.
-    assert!(!wait_for_signal(-1), "nor is a read that fails");
+    assert_eq!(wait_for_signal(-1), Woken::Quit, "nor is a read that fails");
 }
 
 #[test]

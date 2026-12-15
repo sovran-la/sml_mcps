@@ -12,24 +12,14 @@
 //! that list is not something signal handling should know about.
 
 use crate::types::{McpError, Result};
-use std::io;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 
+mod pipe;
+use pipe::{DRAINING, QUIT, SIGNALLED, Woken, create_signal_pipe, send, wait_for_signal};
+
 /// Write end of the self-pipe used by the signal handler. -1 when inactive.
 static SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
-
-/// The byte the handler writes: a signal arrived, run the callback.
-const SIGNALLED: u8 = b'x';
-
-/// The byte [`SignalGuard::drop`] writes: stop watching, run nothing.
-///
-/// The watcher used to be stopped by closing the write end and waiting for
-/// EOF. A pipe only reaches EOF when *every* copy of its write end is closed,
-/// and every child the daemon had spawned held one - so a daemon that had
-/// ever shelled out could not finish exiting. A byte arrives no matter who
-/// else holds the pipe.
-const QUIT: u8 = b'q';
 
 /// Signal handler: writes a byte to the self-pipe so the signal watcher
 /// thread can trigger a clean shutdown. Only uses async-signal-safe ops.
@@ -40,78 +30,6 @@ extern "C" fn shutdown_signal_handler(_sig: libc::c_int) {
     }
 }
 
-/// Write one byte to the pipe. Async-signal-safe.
-///
-/// The write end is non-blocking, so a pipe that is somehow full drops the
-/// byte instead of hanging a signal handler - and a full pipe already has a
-/// byte in it for the watcher to wake on.
-fn send(fd: i32, byte: u8) {
-    unsafe {
-        libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
-    }
-}
-
-/// Create a pipe for signal delivery. Returns (read_fd, write_fd).
-///
-/// Both ends are close-on-exec: these are ours, and a process the daemon
-/// spawns has no business holding either. The write end is non-blocking, for
-/// the handler's sake (see [`send`]).
-fn create_signal_pipe() -> Result<(i32, i32)> {
-    let mut fds = [0i32; 2];
-
-    // Atomically where the platform allows it, so a thread of the
-    // application's that spawns a process at the wrong moment cannot leak
-    // these into it between `pipe` and `fcntl`.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let created = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let created = unsafe { libc::pipe(fds.as_mut_ptr()) };
-    if created == -1 {
-        return Err(io::Error::last_os_error().into());
-    }
-
-    let [read_fd, write_fd] = fds;
-    // Close-on-exec again on Linux is a no-op, and one code path is easier to
-    // trust than two.
-    let configured = set_fd_flag(read_fd, libc::F_GETFD, libc::F_SETFD, libc::FD_CLOEXEC)
-        .and_then(|()| set_fd_flag(write_fd, libc::F_GETFD, libc::F_SETFD, libc::FD_CLOEXEC))
-        .and_then(|()| set_fd_flag(write_fd, libc::F_GETFL, libc::F_SETFL, libc::O_NONBLOCK));
-    if let Err(e) = configured {
-        unsafe {
-            libc::close(read_fd);
-            libc::close(write_fd);
-        }
-        return Err(e.into());
-    }
-
-    Ok((read_fd, write_fd))
-}
-
-/// Add `flag` to a descriptor's flags, read with `get` and written with `set`.
-fn set_fd_flag(fd: i32, get: libc::c_int, set: libc::c_int, flag: libc::c_int) -> io::Result<()> {
-    let current = unsafe { libc::fcntl(fd, get) };
-    if current == -1 || unsafe { libc::fcntl(fd, set, current | flag) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Block until the pipe says something, and say whether it was a signal.
-///
-/// `false` for [`QUIT`], for EOF, and for a read that failed outright: none
-/// of those is a request to shut down. An interrupted read is retried - it is
-/// not an answer at all.
-fn wait_for_signal(read_fd: i32) -> bool {
-    let mut byte = 0u8;
-    loop {
-        let n = unsafe { libc::read(read_fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
-        if n == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        return n == 1 && byte == SIGNALLED;
-    }
-}
-
 /// Install SIGTERM/SIGINT handlers and spawn a watcher thread that runs
 /// `on_signal` when one arrives.
 ///
@@ -119,7 +37,8 @@ fn wait_for_signal(read_fd: i32) -> bool {
 /// constraints on it - the handler itself has already done the only
 /// async-signal-safe thing that happens here. Before it runs, SIGTERM and
 /// SIGINT go back to `SIG_DFL`, so a second signal ends a process whose
-/// shutdown is stuck.
+/// shutdown is stuck. [`SignalGuard::draining`] does the same without a
+/// signal, for a shutdown that began some other way.
 ///
 /// On drop the returned guard tells the watcher to stop, joins it, puts the
 /// previous handlers back, and closes the pipe.
@@ -152,8 +71,8 @@ where
     // SIGPIPE in a process that may not be ignoring it.
     let watcher = thread::Builder::new()
         .name("signal-watcher".into())
-        .spawn(move || {
-            if wait_for_signal(sig_read) {
+        .spawn(move || match wait_for_signal(sig_read) {
+            Woken::Signalled => {
                 // From here on nothing reads the pipe, so a second signal
                 // would be swallowed - and a daemon stuck on its way out
                 // (a listener whose `wake` never returns) could then only be
@@ -162,6 +81,10 @@ where
                 restore_default_dispositions();
                 on_signal();
             }
+            // Already stopping, so the next signal is the second request to
+            // stop, and terminates - whatever made the first one.
+            Woken::Draining => restore_default_dispositions(),
+            Woken::Quit => {}
         });
 
     let watcher = match watcher {
@@ -243,6 +166,20 @@ pub(crate) struct SignalGuard {
     prev_term: libc::sighandler_t,
     prev_int: libc::sighandler_t,
     watcher: Option<thread::JoinHandle<()>>,
+}
+
+impl SignalGuard {
+    /// The daemon has started to drain for a reason of its own - a `stop`
+    /// request, idle exit - rather than a signal: from now on, SIGTERM and
+    /// SIGINT terminate, as a second signal does after a first.
+    ///
+    /// Done by the watcher, never here: [`Drop`] joins the watcher before it
+    /// restores the previous handlers, so the defaults this puts in place can
+    /// never land after - and undo - that restoration. After a signal has
+    /// already been handled, nothing reads the byte, and nothing needs to.
+    pub(crate) fn draining(&self) {
+        send(self.write_fd, DRAINING);
+    }
 }
 
 impl Drop for SignalGuard {

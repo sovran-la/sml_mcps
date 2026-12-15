@@ -195,12 +195,105 @@ fn main() -> Result<()> {
 }
 ```
 
-`auto_start` connects to a running daemon, or starts one if needed (handling stale sockets and PID files, and refusing a socket this user does not own). The shim is a transparent proxy — MCP over stdio on one side, Unix socket on the other.
+`auto_start` connects to a running daemon, or starts one if needed (handling stale sockets and PID files, and refusing a socket this user does not own). The shim is a transparent proxy — MCP over stdio on one side, Unix socket on the other. It forwards everything, including `sml_mcps/drain`, which the daemon honours as a connection's first message, so this shim's client can ask the daemon to drain; `Bridge::run_reconnecting` (below) refuses that request.
+
+`run_stdio` ends the session when the daemon goes away. For a shim whose sessions should carry on through a daemon restart or an upgrade (see *Upgrading a running daemon* below), describe the daemon instead of connecting to it, and let the bridge redial:
+
+```rust
+use sml_mcps::{Bridge, DaemonLauncher, Result, StdioTransport, user_socket_path};
+
+fn main() -> Result<()> {
+    let daemon = DaemonLauncher::new(
+        user_socket_path("my-daemon", "server.sock"),
+        "my-daemon",
+        &["--daemon"],
+    );
+    Bridge::run_reconnecting(StdioTransport::new(), daemon)
+}
+```
+
+`Server::serve_daemon`'s shim does this already.
 
 Staleness is decided under a claim, not guessed: the daemon holds an `flock` on a sibling `.lock` file (next to the `.pid` file) for as long as it serves, and nothing — daemon or shim — unlinks a socket file without holding that claim. This is what stops a server racing to the same path from misreading a daemon caught between `bind` and `listen` as dead and deleting its socket out from under it. The `.lock` file is deliberately never removed; the kernel releases the lock itself when its holder exits, however it exits.
 
 See `examples/unix_server.rs` for a complete single-binary daemon + shim wired up
 by hand, and `examples/serve_daemon.rs` for the same thing in one call.
+
+### Upgrading a running daemon
+
+A daemon started from the old binary would otherwise keep serving after an
+upgrade, and every new shim would connect to it. Three things deal with that,
+and none of them kills anything.
+
+**A daemon stops by draining.** On SIGTERM or SIGINT, on a `stop_daemon`
+request, and on idle exit alike, it stops accepting, unlinks its socket file,
+closes every listener (so a TCP port is free for a successor too), runs your
+`on_drain` hook, removes its PID file and identity record, and releases its
+claim on the path - after which a successor can bind there. Then it lets every
+connection it already has finish what it is doing (a tool call in progress, one
+waiting on an elicitation, a running task, a finished task whose result the
+client has not fetched yet - for as long as that result's TTL keeps it), closes
+each at its next idle point, and exits when the last has gone. No connection is
+closed before the path is released, so a shim sent away always finds it free.
+There is no deadline. Once a drain is under way, whatever began it, the next
+SIGTERM or SIGINT terminates: after a signal that is the second one, and after
+a `stop` the first. So the old and new daemons overlap: anything they both
+write must tolerate that, and `on_drain` is the place to flush state the
+successor reads. Keep it quick: a session *starting* while it runs waits out
+the shim's two-second startup grace, and fails to start if the hook is still
+running then.
+
+```rust
+DaemonOptions::new(socket_path)
+    .idle_timeout(Duration::from_secs(300))
+    .on_drain(move || store.flush())
+```
+
+`UnixServer::on_drain` is the same hook.
+
+**Asking it to stop.** `stop_daemon(socket_path)` asks the daemon over its own
+socket and returns once the path is released: `Stopped { pid }`,
+`NotRunning`, `AlreadyStopping`, or `Unsupported` for a daemon built before
+this existed (left running; it still exits when idle). It never signals a
+process, so a stale PID file naming some other process cannot get it killed.
+The CLI harness's `stop` and `install` use it (see `Cli::daemon_socket`).
+
+**A shim checks the daemon's binary.** A daemon records which executable it
+is running beside its socket (`server.identity`: the file's device, inode,
+size and modification time), before it binds the socket, so whatever a shim
+can connect to has already said what it is. A shim's first connection
+compares that with the file it would start itself, and drains and replaces a
+daemon whose executable has been replaced on disk, or which a newer
+executable at another path is now starting. That catches upgrades nothing
+told the daemon about - `cargo install`, a rebuild, a package manager. It
+compares files, not version strings or paths: a rebuild with the same version
+is still a new binary, and a Homebrew binary reached through its `opt` link
+and its `Cellar` path is one file, so the check does not flap between them.
+A reconnect never replaces a daemon, so two builds sharing a socket cannot
+take turns replacing each other.
+The shim's drain request names the daemon it judged, by process id, and any
+other daemon refuses it - so when two shims start together after an upgrade,
+the second does not drain the daemon the first one just started.
+
+**Sessions carry on.** A shim run through `Bridge::run_reconnecting` (which
+`serve_daemon`'s shim is) reconnects when its daemon closes the connection,
+replays the client's `initialize` and `notifications/initialized`, and sends
+`notifications/tools/list_changed` (and the `resources` and `prompts` variants
+when the server has those - sent whether or not the server declared
+`listChanged`, since the tools may have changed with the binary). A request the
+old daemon had not answered gets an error with its id (`-32603`,
+`data.reason = "connection_lost"`); one it was still working on when it began
+to drain is answered, because draining waits for it. The shim makes at most
+three reconnect attempts a minute, counting failed ones: a dial that fails, or
+a successor that refuses the replayed `initialize`, is tried again while the
+minute has room, and a session that needs more ends with an error rather than
+looping. The remote `--connect` shim is unchanged: it never
+starts a daemon, so it has nothing to reconnect to on its own. A client's own
+`sml_mcps/drain` request is answered `-32601` and never forwarded, so one
+session cannot drain the daemon under the others.
+
+See `examples/graceful_upgrade.rs`, whose counter survives a restart through
+`on_drain`.
 
 ### More than one listener
 
@@ -262,14 +355,15 @@ runs tools as the daemon's user. Bind it somewhere only people you already trust
 can reach.
 
 **For anything else — mTLS included — implement `Listener` yourself.** It has
-three methods, and `accept` hands back a `Box<dyn Transport>`, so whatever the
-connection needs before it can carry messages happens on your side of the seam.
-sml_mcps carries no TLS dependency and never learns of one:
+three required methods, and `accept` hands back a `Box<dyn Transport>`, so
+whatever the connection needs before it can carry messages happens on your side
+of the seam. sml_mcps carries no TLS dependency and never learns of one:
 
 ```rust
 use sml_mcps::{Listener, StreamTransport, Transport};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::time::Duration;
 
 struct MtlsListener {
     tcp: TcpListener,
@@ -290,12 +384,24 @@ impl Listener for MtlsListener {
     // threads on the way out, so a listener that cannot be woken is a daemon
     // that cannot exit.
     fn wake(&self) -> io::Result<()> {
-        TcpStream::connect(self.addr).map(|_| ())
+        TcpStream::connect_timeout(&self.addr, Duration::from_secs(1)).map(|_| ())
     }
 
     fn describe(&self) -> String { format!("mtls://{}", self.addr) }
 }
 ```
+
+A fourth, `close`, should give the address back. A draining daemon calls it on
+every listener when it releases its socket path, so a successor can listen on
+the same address while the old daemon finishes its calls. The default does
+nothing, which keeps the address until the old daemon exits - fine for an
+address nothing else wants, but a successor binding the same port fails to
+start until then. Hold the listening socket in a `Mutex<Option<TcpListener>>`
+and drop it in `close`, as `TcpSocketListener` does. The daemon never calls
+`accept` or `wake` again after `close`, and never calls `close` while a `wake`
+is still running - whichever thread asked the daemon to stop - so a `wake`
+cannot reach a successor that has taken the address over. In return `wake` has
+to return on its own: connect with a timeout, never wait for `close`.
 
 `StreamTransport` wraps anything `Read + Write + Send` in the same
 newline-delimited JSON-RPC framing. It is honest about what an opaque stream
@@ -326,8 +432,9 @@ asks again after `idle_timeout`, so the poll interval is that timeout and not a
 second knob. It is asked only at the moment the daemon is about to leave, and
 never while a client is connected.
 
-**A signal is not vetoable.** SIGTERM and SIGINT mean now; this is a guard on the
-daemon's own decision to leave, not on the operator's.
+**A signal is not vetoable.** SIGTERM and SIGINT start a drain at once (see
+*Upgrading a running daemon*); this is a guard on the daemon's own decision to
+leave, not on the operator's.
 
 With no `busy_check` configured, nothing about the idle path changes.
 
@@ -686,6 +793,20 @@ COMMANDS:
     health       Run health checks
     doctor       Run diagnostic checks
 ```
+
+A server that runs as a daemon names its socket, and gets a `stop` command:
+
+```rust
+Cli::new(ServerEntry::new("my-mcp", &["serve"]))
+    .daemon_socket(sml_mcps::user_socket_path("my-mcp", "server.sock"))
+```
+
+`stop` asks the daemon to drain (see *Upgrading a running daemon*) and returns
+once its socket is released; with nothing running it succeeds and says so.
+`install` does the same first, before `on_install` and before any client
+config is written, so re-running `install` after an upgrade never leaves the
+old binary serving. A daemon that cannot be stopped is a warning, and the
+install carries on.
 
 Six clients are known, on macOS and Linux:
 

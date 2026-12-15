@@ -3,7 +3,7 @@
 //! one place it is handed to the daemon.
 
 use crate::bridge::transform::ShimTransform;
-use crate::transport::daemon_state::BusyCheck;
+use crate::transport::daemon_state::{BusyCheck, DrainHook};
 use crate::transport::{Listener, UnixServer};
 use crate::types::{JsonRpcMessage, Result};
 use std::fmt;
@@ -11,20 +11,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// A bind put off until this process knows it is the one that will serve.
-///
-/// In a `Mutex` only so that holding one does not cost [`DaemonOptions`] its
-/// `Sync`: the closure is `Send` and called once, by value, and nothing ever
-/// locks it.
-type DeferredBind = Mutex<Box<dyn FnOnce() -> Result<Arc<dyn Listener>> + Send>>;
-
-/// One of the daemon's extra listeners, in the order it was added.
-enum ListenerEntry {
-    /// Bound by the caller, before the mode was known.
-    Bound(Arc<dyn Listener>),
-    /// To be bound by [`DaemonOptions::configure`], in the serving process.
-    Deferred(DeferredBind),
-}
+mod listener_entry;
+use listener_entry::{ListenerEntry, describe_bound, resolve};
 
 /// Everything a [`serve_daemon`](crate::Server::serve_daemon) daemon can be
 /// told.
@@ -72,6 +60,7 @@ pub struct DaemonOptions {
     max_connections: Option<usize>,
     listeners: Vec<ListenerEntry>,
     busy_check: Option<BusyCheck>,
+    on_drain: Option<DrainHook>,
     pub(super) shim_transform: Option<ShimTransform>,
 }
 
@@ -88,6 +77,7 @@ impl DaemonOptions {
             max_connections: None,
             listeners: Vec::new(),
             busy_check: None,
+            on_drain: None,
             shim_transform: None,
         }
     }
@@ -179,6 +169,19 @@ impl DaemonOptions {
         self
     }
 
+    /// Run `hook` when the daemon starts to drain, before a successor can
+    /// start - the place to flush state the next daemon will read.
+    ///
+    /// See [`UnixServer::on_drain`], which this is passed straight through to,
+    /// for when it runs and what it overlaps with.
+    pub fn on_drain<F>(mut self, hook: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.on_drain = Some(Arc::new(hook));
+        self
+    }
+
     /// Rewrite each message the MCP client sends before the shim forwards it
     /// to the daemon. Default: forward every message as it was read.
     ///
@@ -241,6 +244,9 @@ impl DaemonOptions {
         if let Some(is_busy) = self.busy_check {
             daemon = daemon.shared_busy_check(is_busy);
         }
+        if let Some(hook) = self.on_drain {
+            daemon = daemon.shared_on_drain(hook);
+        }
         for listener in resolve(self.listeners)? {
             daemon = daemon.shared_listener(listener);
         }
@@ -249,35 +255,13 @@ impl DaemonOptions {
     }
 }
 
-/// Every listener, bound, in the order it was added.
-fn resolve(entries: Vec<ListenerEntry>) -> Result<Vec<Arc<dyn Listener>>> {
-    entries
-        .into_iter()
-        .map(|entry| match entry {
-            ListenerEntry::Bound(listener) => Ok(listener),
-            ListenerEntry::Deferred(bind) => {
-                // Never locked, so never poisoned; taken apart either way.
-                let bind = bind.into_inner().unwrap_or_else(|e| e.into_inner());
-                bind()
-            }
-        })
-        .collect()
-}
-
 /// Names what was configured, without pretending it can show a closure.
 ///
 /// A deferred listener has not been bound yet, so there is nothing to
 /// describe but how many there are.
 impl fmt::Debug for DaemonOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let bound: Vec<String> = self
-            .listeners
-            .iter()
-            .filter_map(|entry| match entry {
-                ListenerEntry::Bound(listener) => Some(listener.describe()),
-                ListenerEntry::Deferred(_) => None,
-            })
-            .collect();
+        let bound = describe_bound(&self.listeners);
         let deferred = self.listeners.len() - bound.len();
 
         f.debug_struct("DaemonOptions")
@@ -288,6 +272,7 @@ impl fmt::Debug for DaemonOptions {
             .field("deferred_listeners", &deferred)
             .field("listeners", &bound)
             .field("busy_check", &self.busy_check.is_some())
+            .field("on_drain", &self.on_drain.is_some())
             .field("shim_transform", &self.shim_transform.is_some())
             .finish()
     }

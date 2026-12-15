@@ -11,6 +11,10 @@
 //! next upgrade. `opt/<formula>` is the link Homebrew keeps stable across
 //! upgrades for exactly this purpose, so that is the path written instead.
 //!
+//! The shim that relaunches its own daemon uses the same path, for the same
+//! reason: a session that outlives a `brew upgrade` reconnects by starting the
+//! daemon again, and the versioned path it was launched from may be gone.
+//!
 //! The rewrite is opt-or-unchanged: the `opt` path is used only when it exists
 //! and resolves to the same file as the running binary, and anything else -
 //! no `opt` link, one pointing at another version, a path that only looks
@@ -23,6 +27,7 @@ const CELLAR: &str = "Cellar";
 
 /// The command to write for the running binary at `exe`:
 /// [`stable_command_path`] with the real [`same_file`] check, as text.
+#[cfg(any(feature = "cli", test))]
 pub(crate) fn command_for(exe: &Path) -> String {
     stable_command_path(exe, same_file).display().to_string()
 }

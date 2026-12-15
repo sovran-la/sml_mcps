@@ -28,11 +28,15 @@
 
 use crate::server::{Server, ServerConfig};
 use crate::socket::{SocketLock, ensure_private_parent_dir, owned_by_current_user};
+use crate::transport::control::DaemonCtl;
 use crate::transport::daemon_state::{
-    ActiveGuard, Admission, BusyCheck, ConnState, Listeners, Shared, admit, describe, idle_watcher,
-    release, request_shutdown, shutdown_requested,
+    ActiveGuard, Admission, BusyCheck, ConnState, DrainHook, Listeners, Shared, admit,
+    close_listeners, describe, flag_shutdown, idle_watcher, mark_released, release,
+    request_shutdown, shutdown_requested, wait_for_connections, wake_listeners,
 };
 use crate::transport::daemonize::{daemonize_fork, redirect_stdio_to_devnull};
+use crate::transport::drain::DrainTransport;
+use crate::transport::identity::PublishedIdentity;
 use crate::transport::pid_file::write_pid_file;
 use crate::transport::signals::install_signal_handlers;
 use crate::transport::{Listener, Transport, UnixSocketListener};
@@ -94,6 +98,8 @@ pub struct UnixServer<C> {
     /// The application's veto on idle exit. `None` means the idle clock is the
     /// only thing consulted, which is what it always was.
     busy_check: Option<BusyCheck>,
+    /// Run once accepting has stopped and before the socket path is released.
+    on_drain: Option<DrainHook>,
 }
 
 impl<C: Send + Sync + 'static> UnixServer<C> {
@@ -106,6 +112,7 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             listeners: Vec::new(),
             busy_check: None,
+            on_drain: None,
         }
     }
 
@@ -228,6 +235,62 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
         self
     }
 
+    /// Run `hook` when the daemon starts to drain, before a successor can
+    /// start.
+    ///
+    /// A daemon stops by draining - on SIGTERM or SIGINT, on a
+    /// [`stop_daemon`](crate::transport::stop_daemon) request (what the CLI's
+    /// `stop` and `install` send, and what a shim sends a daemon whose binary
+    /// has been replaced), and on idle exit. It stops accepting, unlinks its
+    /// socket file, closes every [`listener`](Self::listener) (see
+    /// [`Listener::close`]), runs this hook, removes its PID file and
+    /// releases its claim on the path, and only then lets a new daemon bind
+    /// there. Then it lets every connection it already has finish what it is
+    /// doing - a tool call in progress, one waiting on an elicitation, a
+    /// running task, a finished task whose result the client has not fetched
+    /// yet (for as long as that result's TTL keeps it) - and closes each at
+    /// its next idle point, and exits when the last has gone. There is no
+    /// deadline on that. Once a drain is under way, whatever began it, the
+    /// next SIGTERM or SIGINT terminates: after a signal that is the second
+    /// one, and after a `stop` or idle exit it is the first.
+    ///
+    /// So the hook is the place to flush state the successor will read, and
+    /// to stop writing state only one process may write:
+    ///
+    /// ```ignore
+    /// let store = store.clone();
+    /// UnixServer::new(config).on_drain(move || store.flush())
+    /// ```
+    ///
+    /// The details worth knowing:
+    ///
+    /// - **The old and new daemon overlap.** Requests already in flight carry
+    ///   on after the hook returns, while the successor may already be
+    ///   serving. State written by both must tolerate that, or the hook must
+    ///   make sure the old daemon stops writing it.
+    /// - Keep it quick. Sessions already open are left alone until it has
+    ///   returned, and then find the path free when they reconnect; a `stop`
+    ///   waits for it too. But a client *starting* a session while it runs
+    ///   finds no socket and this daemon's PID file still in place, so its
+    ///   shim waits out [`Bridge::auto_start`](crate::Bridge::auto_start)'s
+    ///   two-second startup grace - and if the hook is still running when
+    ///   that is up, the daemon the shim starts stands down on the claim this
+    ///   one still holds, and that session fails to start.
+    /// - It runs once, on the thread that called `serve`, with no lock of ours
+    ///   held. A panic in it is caught and reported, and the drain carries on.
+    pub fn on_drain<F>(self, hook: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.shared_on_drain(Arc::new(hook))
+    }
+
+    /// [`on_drain`](Self::on_drain) for a hook that is already shared.
+    pub(crate) fn shared_on_drain(mut self, hook: DrainHook) -> Self {
+        self.on_drain = Some(hook);
+        self
+    }
+
     /// Run in the foreground (for debugging/development).
     ///
     /// Binds the socket, accepts connections, and blocks. The `context_factory`
@@ -295,6 +358,7 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
             max_connections,
             listeners: extra,
             busy_check,
+            on_drain,
         } = self;
 
         // The directory the socket goes in, private to this user, before
@@ -303,18 +367,30 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
         ensure_private_parent_dir(&socket_path)?;
 
         // The claim on the socket path, held until this server has stopped
-        // serving and unlinked its own socket (`cleanup` runs before `claim`
-        // drops). Everything between here and `bind` - the staleness probe,
-        // the unlink - happens under it, so no other server can misread this
-        // one mid-bind as stale and delete its socket. See [`SocketLock`].
+        // serving and unlinked its own socket (the release at the end of this
+        // function runs before `claim` drops). Everything between here and
+        // `bind` - the staleness probe, the unlink - happens under it, so no
+        // other server can misread this one mid-bind as stale and delete its
+        // socket. See [`SocketLock`].
         let claim = claim_socket_path(&socket_path)?;
 
         // Clear a stale socket (or refuse if a live server owns it).
         prepare_socket_path(&socket_path, &claim)?;
 
+        // Which binary this is, for a shim deciding whether to replace it.
+        // Before `bind`: no shim can connect until then, so every one that
+        // does reads this daemon's record. Declared after `claim`, so it is
+        // removed before the claim goes on every way out - including a
+        // failed start.
+        let identity = PublishedIdentity::publish(&socket_path, &config.version);
+
         let bound = UnixListener::bind(&socket_path).map_err(|e| {
             McpError::Internal(format!("failed to bind {}: {}", socket_path.display(), e))
         })?;
+
+        // A test's hold on the steps between `bind` and serving.
+        #[cfg(test)]
+        identity_tests::after_bind();
 
         // Primary first: see `Listeners`.
         let mut listeners: Listeners = Vec::with_capacity(extra.len() + 1);
@@ -324,13 +400,15 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
         let setup = setup.map(Arc::new);
         let factory = Arc::new(context_factory);
         let shared: Shared = Arc::new((Mutex::new(ConnState::default()), Condvar::new()));
+        // What a drain request on the Unix socket reaches.
+        let control = Arc::new(DaemonCtl::new(shared.clone(), listeners.clone()));
 
         // Signal handling: SIGTERM/SIGINT flag the shutdown and wake every
         // listener, through the same path the idle watcher uses. The guard
         // restores previous handlers on drop. Installed BEFORE the PID file
         // is written so that signals are handled from the moment external
         // processes can discover the daemon's PID.
-        let _signal_guard = {
+        let signals = {
             let shared = shared.clone();
             let listeners = listeners.clone();
             install_signal_handlers(move || request_shutdown(&shared, &listeners))?
@@ -341,6 +419,8 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
         // bind means the file only exists when we actually hold the socket.
         if let Some(ref pid) = pid_path {
             write_pid_file(pid)?;
+        }
+        if pid_path.is_some() {
             redirect_stdio_to_devnull()?;
         }
 
@@ -365,16 +445,50 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
             &config,
             &setup,
             &factory,
+            &control,
         );
+
+        // Whatever began the drain - a signal, a `stop`, idle exit - the next
+        // SIGTERM or SIGINT is a second request to stop, and terminates.
+        signals.draining();
 
         // The idle watcher is waiting on the same flag `serve_listeners` has
         // already set on its way back here, whatever ended the daemon - so
-        // this only has to wait for it.
+        // this only has to wait for it, and an application `busy_check` it is
+        // running finishes before the path is given up.
         if let Some(w) = watcher {
             let _ = w.join();
         }
 
-        cleanup(&socket_path, pid_path.as_deref());
+        // Accepting has stopped everywhere, whatever stopped it. Give the
+        // path up: first the socket file, so nobody new connects into a
+        // backlog that will never be served; then every listener, which turns
+        // away what is still in its backlog and gives its address back (a
+        // successor may listen on the same TCP port); then the application's
+        // hook; then the PID file, the identity record and the claim, after
+        // which a successor may bind. All of it under the claim, and none of
+        // it ever again - so this daemon's exit cannot touch a successor's
+        // files.
+        //
+        // A `stop` or a signal may still be knocking on the listeners - the
+        // thread that raised the flag is not one this joins. Closing waits
+        // for that knock to finish and stops any later one from starting, so
+        // no knock reaches an address once it is given back.
+        let _ = std::fs::remove_file(&socket_path);
+        close_listeners(&shared, &listeners);
+        if let Some(hook) = on_drain {
+            run_drain_hook(&hook);
+        }
+        if let Some(pid) = pid_path.as_deref() {
+            let _ = std::fs::remove_file(pid);
+        }
+        drop(identity);
+        drop(claim);
+        mark_released(&shared);
+
+        // And the drain itself: every connection closes at its next idle
+        // point, and the daemon leaves with the last.
+        wait_for_connections(&shared);
         result
     }
 }
@@ -392,6 +506,7 @@ fn serve_listeners<C, F>(
     config: &ServerConfig,
     setup: &Option<Arc<SetupFn<C>>>,
     factory: &Arc<F>,
+    control: &Arc<DaemonCtl>,
 ) -> Result<()>
 where
     C: Send + Sync + 'static,
@@ -416,6 +531,7 @@ where
         let spawned = thread::Builder::new()
             .name(format!("accept-{}", name))
             .spawn(move || {
+                // No control: a drain is the Unix socket's to ask for.
                 let outcome = accept_loop(
                     &*listener,
                     &shared,
@@ -423,6 +539,7 @@ where
                     &config,
                     &setup,
                     &factory,
+                    None,
                 );
                 if let Err(e) = outcome {
                     eprintln!("listener {} stopped: {}", reported, e);
@@ -446,11 +563,23 @@ where
 
     let result = match refused {
         Some(e) => Err(e),
-        None => accept_loop(&**primary, shared, max_connections, config, setup, factory),
+        None => accept_loop(
+            &**primary,
+            shared,
+            max_connections,
+            config,
+            setup,
+            factory,
+            Some(control),
+        ),
     };
 
     // Whatever ended this, the other listeners are still parked in `accept`.
-    request_shutdown(shared, listeners);
+    // Knocked on even if whoever raised the flag already did - a second
+    // chance for a wake that failed - which is safe here, and only here:
+    // the path has not been released, so every address is still ours.
+    flag_shutdown(shared);
+    wake_listeners(shared, extra);
     for handle in accepting {
         let _ = handle.join();
     }
@@ -467,6 +596,7 @@ fn accept_loop<C, F>(
     config: &ServerConfig,
     setup: &Option<Arc<SetupFn<C>>>,
     factory: &Arc<F>,
+    control: Option<&Arc<DaemonCtl>>,
 ) -> Result<()>
 where
     C: Send + Sync + 'static,
@@ -509,9 +639,18 @@ where
         let setup = setup.clone();
         let factory = factory.clone();
         let shared_thread = shared.clone();
+        let control = control.cloned();
 
         let spawn = thread::Builder::new().name(conn_id.clone()).spawn(move || {
-            handle_connection(transport, conn_id, cfg, setup, factory, shared_thread)
+            handle_connection(
+                transport,
+                conn_id,
+                cfg,
+                setup,
+                factory,
+                shared_thread,
+                control,
+            )
         });
 
         if let Err(e) = spawn {
@@ -535,12 +674,13 @@ fn handle_connection<C, F>(
     setup: Option<Arc<SetupFn<C>>>,
     factory: Arc<F>,
     shared: Shared,
+    control: Option<Arc<DaemonCtl>>,
 ) where
     C: Send + Sync + 'static,
     F: Fn(&str) -> C,
 {
     // Decrements `active` on any exit path, including panic.
-    let _guard = ActiveGuard(shared);
+    let _guard = ActiveGuard(shared.clone());
 
     let context = factory(&conn_id);
     let mut server: Server<C> = Server::new(config);
@@ -552,8 +692,21 @@ fn handle_connection<C, F>(
         return;
     }
 
+    // Closes itself at its first idle point once the daemon is draining.
+    let tasks = server.task_store().cloned();
+    let transport = DrainTransport::new(transport, shared, tasks, control);
+
     if let Err(e) = server.start(transport, context) {
         eprintln!("[{}] connection closed: {}", conn_id, e);
+    }
+}
+
+/// Run the application's drain hook, surviving a panic in it: the drain has to
+/// finish whatever the hook does, or the socket path is never released.
+fn run_drain_hook(hook: &DrainHook) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook()));
+    if outcome.is_err() {
+        eprintln!("the drain hook panicked; carrying on with the drain");
     }
 }
 
@@ -563,14 +716,6 @@ pub(crate) fn pid_path_for(socket_path: &Path) -> PathBuf {
     let mut p = socket_path.to_path_buf();
     p.set_extension("pid");
     p
-}
-
-/// Remove the socket file and, if present, the PID file. Best-effort.
-fn cleanup(socket_path: &Path, pid_path: Option<&Path>) {
-    let _ = std::fs::remove_file(socket_path);
-    if let Some(pid) = pid_path {
-        let _ = std::fs::remove_file(pid);
-    }
 }
 
 /// Take the claim on the socket path, or say who beat us to it.
@@ -646,6 +791,18 @@ fn prepare_socket_path(path: &Path, _claim: &SocketLock) -> Result<()> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "unix_server_drain_tests.rs"]
+mod drain_tests;
+
+#[cfg(test)]
+#[path = "unix_server_knock_tests.rs"]
+mod knock_tests;
+
+#[cfg(test)]
+#[path = "unix_server_identity_tests.rs"]
+mod identity_tests;
 
 #[cfg(test)]
 mod tests {
@@ -951,6 +1108,7 @@ mod tests {
                 &config,
                 &None::<Arc<SetupFn<TestContext>>>,
                 &factory,
+                None,
             )
         });
 
@@ -986,7 +1144,7 @@ mod tests {
     //
 
     #[test]
-    fn test_write_pid_file_and_cleanup() {
+    fn test_write_pid_file() {
         let sock = temp_socket();
         let pid = pid_path_for(&sock);
 
@@ -996,9 +1154,9 @@ mod tests {
         let written: i32 = contents.trim().parse().unwrap();
         assert_eq!(written, unsafe { libc::getpid() });
 
-        // cleanup removes both socket (absent here) and pid file.
-        cleanup(&sock, Some(&pid));
-        assert!(!pid.exists());
+        // Removal on the way out is `run`'s, under the claim; see the drain
+        // tests in `tests/graceful_drain.rs`.
+        std::fs::remove_file(&pid).unwrap();
     }
 
     /// The claim on `path`, for tests exercising what happens under it.
