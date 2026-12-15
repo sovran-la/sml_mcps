@@ -3,7 +3,7 @@ use crate::transport::Transport;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 //
 // The connection ceiling
