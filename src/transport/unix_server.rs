@@ -36,6 +36,7 @@ use crate::transport::daemon_state::{
 };
 use crate::transport::daemonize::{daemonize_fork, redirect_stdio_to_devnull};
 use crate::transport::drain::DrainTransport;
+use crate::transport::identity::{DaemonIdentity, identity_path_for};
 use crate::transport::pid_file::write_pid_file;
 use crate::transport::signals::install_signal_handlers;
 use crate::transport::{Listener, Transport, UnixSocketListener};
@@ -399,6 +400,12 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
         if let Some(ref pid) = pid_path {
             write_pid_file(pid)?;
         }
+        // Which binary this is, for a shim deciding whether to replace it.
+        // Best-effort: without it a shim simply keeps using this daemon.
+        let identity_path = identity_path_for(&socket_path);
+        if let Err(e) = DaemonIdentity::current(&config.version).write(&identity_path) {
+            eprintln!("could not record daemon identity: {}", e);
+        }
         if pid_path.is_some() {
             redirect_stdio_to_devnull()?;
         }
@@ -430,7 +437,7 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
         // Accepting has stopped everywhere, whatever stopped it. Give the
         // path up: first the socket file, so nobody new connects into a
         // backlog that will never be served; then the application's hook;
-        // then the PID file and the claim, after which
+        // then the PID file, the identity record and the claim, after which
         // a successor may bind. All of it under the claim, and none of it
         // ever again - so this daemon's exit cannot touch a successor's files.
         let _ = std::fs::remove_file(&socket_path);
@@ -441,6 +448,7 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
         if let Some(pid) = pid_path.as_deref() {
             let _ = std::fs::remove_file(pid);
         }
+        let _ = std::fs::remove_file(&identity_path);
         drop(claim);
         mark_released(&shared);
 

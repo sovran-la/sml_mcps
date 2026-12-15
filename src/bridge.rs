@@ -30,6 +30,7 @@
 //! Unix-only: gated behind `#[cfg(unix)]`.
 
 pub mod transform;
+mod upgrade;
 
 use self::transform::{ShimTransform, Verdict};
 use crate::server::{error_id, is_malformed};
@@ -89,6 +90,19 @@ impl Bridge {
     /// `daemon_bin` must double-fork (e.g. via
     /// [`UnixServer::serve_daemon`](crate::UnixServer::serve_daemon)) so the
     /// spawned process exits promptly once the detached daemon is running.
+    ///
+    /// # Replacing an out-of-date daemon
+    ///
+    /// A daemon records which executable it was started from. If that file
+    /// has since been replaced or removed (a rebuild, `cargo install`,
+    /// `brew upgrade`), or `daemon_bin` is a different and newer file, the
+    /// running daemon is asked to drain - as
+    /// [`stop_daemon`](crate::transport::stop_daemon) asks - and `daemon_bin`
+    /// is started in its place. The old daemon finishes its own sessions
+    /// first. "Which executable" is the file, not a version string, so this
+    /// needs nothing from the caller, and two links to one binary (Homebrew's
+    /// `opt/` and `Cellar/`) are the same binary. A daemon built before this
+    /// existed records nothing and is used as it is.
     pub fn auto_start(
         socket_path: impl AsRef<Path>,
         daemon_bin: &str,
@@ -331,6 +345,26 @@ fn auto_start_inner(
     startup_grace: Duration,
     ready_timeout: Duration,
 ) -> Result<UnixTransport> {
+    connect_or_start(
+        socket_path,
+        daemon_bin,
+        daemon_args,
+        startup_grace,
+        ready_timeout,
+        true,
+    )
+}
+
+/// Connect to the daemon on `socket_path`, starting `daemon_bin` if there is
+/// none - and, when `replace_stale`, if the one there is out of date.
+fn connect_or_start(
+    socket_path: &Path,
+    daemon_bin: &str,
+    daemon_args: &[&str],
+    startup_grace: Duration,
+    ready_timeout: Duration,
+    replace_stale: bool,
+) -> Result<UnixTransport> {
     // Before anything is connected to. A socket this user does not own is one
     // another account may be listening on, and a shim that connects anyway has
     // handed them the whole session. The daemon side refuses to bind such a
@@ -346,9 +380,25 @@ fn auto_start_inner(
         )));
     }
 
-    // Fast path: a daemon is already accepting connections.
+    // Fast path: a daemon is already accepting connections - and it is the
+    // one this shim would start, or there is no replacing it.
     if let Ok(t) = UnixTransport::connect(socket_path) {
-        return Ok(t);
+        let stale = replace_stale
+            .then(|| upgrade::out_of_date(socket_path, daemon_bin))
+            .flatten();
+        let Some(why) = stale else {
+            return Ok(t);
+        };
+        // Our connection would hold the drain open no longer than its first
+        // idle moment, but there is no reason to keep it at all.
+        drop(t);
+        if !upgrade::retire(socket_path, why) {
+            // Out of date, but not ours to stop: use it.
+            if let Ok(t) = UnixTransport::connect(socket_path) {
+                return Ok(t);
+            }
+        }
+        // Retired, and its path released: start the new one below.
     }
 
     let pid_path = pid_path_for(socket_path);

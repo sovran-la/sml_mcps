@@ -21,7 +21,8 @@ pub(crate) fn write_pid_file(path: &Path) -> Result<()> {
 }
 
 /// Publish `contents` at `path` the way the PID file is published: private to
-/// this user, synced, and renamed into place whole.
+/// this user, synced, and renamed into place whole. The daemon's identity
+/// record goes through here too, for the same reasons.
 pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
     let mut pending = PendingPid::create(path)?;
     pending.file.write_all(contents)?;

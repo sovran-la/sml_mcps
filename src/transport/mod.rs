@@ -31,6 +31,9 @@ mod daemonize;
 pub(crate) mod drain;
 
 #[cfg(unix)]
+pub(crate) mod identity;
+
+#[cfg(unix)]
 mod listener;
 
 #[cfg(unix)]

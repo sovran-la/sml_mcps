@@ -89,6 +89,7 @@ fn a_running_daemon_is_stopped_and_its_path_released() {
     // Released by the time the answer came: nothing at the path, and the
     // claim free for a successor.
     assert!(!socket.exists());
+    assert!(!crate::transport::identity::identity_path_for(&socket).exists());
     assert!(SocketLock::acquire(&socket).unwrap().is_some());
 
     daemon.join().unwrap().unwrap();
