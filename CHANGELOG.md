@@ -3,6 +3,79 @@
 Before 1.0, versioning is `0.BREAKING.FEATUREORFIX`. Compatible additions
 and fixes increment the last component; breaking changes increment the middle.
 
+## 0.7.6
+
+Upgrading a server no longer leaves the old binary's daemon serving, and no
+session has to reconnect for it. All additions; nothing existing changes shape.
+
+### Draining
+
+- A daemon now stops by draining, whatever stops it: SIGTERM or SIGINT, a
+  `stop_daemon` request, or idle exit. It stops accepting, unlinks its socket,
+  runs the new `on_drain` hook (`DaemonOptions::on_drain`,
+  `UnixServer::on_drain`), removes its PID file and releases its claim - after
+  which a successor can bind - then lets each open connection finish its
+  in-flight requests (including ones waiting on an elicitation, and running
+  tasks), closes it at its next idle point, and exits with the last one. There
+  is no deadline; a second signal still terminates (0.7.4's N6). Before, the
+  first SIGTERM ended the accept loop and the process exited with connections
+  mid-request. The old and new daemons overlap; `on_drain` is where to flush
+  state the successor reads.
+- The daemon's exit no longer removes anything: its PID file, socket and claim
+  are released at the start of the drain, under the claim, so a successor's
+  files are never touched.
+- `stop_daemon(socket_path) -> StopOutcome` asks a daemon to drain over its
+  own socket (an `sml_mcps/drain` request, answered only on the Unix socket)
+  and returns once the path is released. It never signals a process, so a
+  stale PID file cannot get an unrelated process killed. A daemon from an
+  earlier version answers `Unsupported` and is left running.
+
+### Replacing an out-of-date daemon
+
+- A daemon writes `<socket>.identity` beside its PID file: the device, inode,
+  size and modification time of its executable, plus versions for people.
+- `Bridge::auto_start` (and so every `serve_daemon` shim) compares that with
+  the executable it would start, and drains and replaces a daemon whose
+  executable was replaced on disk, or that a newer executable at another path
+  is now starting. Files are compared, not version strings or paths, so a
+  same-version rebuild counts and a Homebrew `opt` and `Cellar` path to one
+  file do not. A daemon that cannot be asked is used as before.
+- The `serve_daemon` shim relaunches its daemon through the Homebrew `opt`
+  path when it was started through the `Cellar` path, as `install` already
+  writes it.
+
+### Sessions that carry on
+
+- `Bridge::run_reconnecting` and `Bridge::run_reconnecting_with_transform`
+  take a `DaemonLauncher` and keep the session when the daemon closes it:
+  reconnect, replay the client's `initialize` and `notifications/initialized`,
+  discard the replayed answer, and send `notifications/tools/list_changed`
+  (plus the `resources` and `prompts` variants the server declared). A client
+  request the old daemon had not answered gets a `-32603` error with
+  `data.reason = "connection_lost"`; a daemon request the client had not
+  answered is cancelled. More than three reconnects a minute, or a failed one,
+  ends the session with an error. `serve_daemon`'s shim uses it. `Bridge::run`
+  and the remote `--connect` shim are unchanged.
+
+### CLI
+
+- `Cli::daemon_socket(path)` adds a `stop` command, and makes `install` stop
+  the daemon before its hook and before writing any client config. A daemon
+  that cannot be stopped is a warning; the install carries on.
+
+### Fix
+
+- On macOS, a `UnixTransport` read with a timeout no longer fails with
+  `EINVAL` when the peer has already closed: the kernel refuses to set a
+  timeout on a socket shut in both directions, which threw away a message
+  that had arrived before the close. Such a read cannot block, so it now goes
+  ahead untimed.
+
+### Example
+
+- `examples/graceful_upgrade.rs`: a counter carried across a restart through
+  `on_drain`, with a long call and an elicitation to drain around.
+
 ## 0.7.5
 
 - When the running binary's path is inside a Homebrew `Cellar` (always so on
