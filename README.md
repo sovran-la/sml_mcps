@@ -357,6 +357,7 @@ of the seam. sml_mcps carries no TLS dependency and never learns of one:
 use sml_mcps::{Listener, StreamTransport, Transport};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::time::Duration;
 
 struct MtlsListener {
     tcp: TcpListener,
@@ -377,7 +378,7 @@ impl Listener for MtlsListener {
     // threads on the way out, so a listener that cannot be woken is a daemon
     // that cannot exit.
     fn wake(&self) -> io::Result<()> {
-        TcpStream::connect(self.addr).map(|_| ())
+        TcpStream::connect_timeout(&self.addr, Duration::from_secs(1)).map(|_| ())
     }
 
     fn describe(&self) -> String { format!("mtls://{}", self.addr) }
@@ -391,7 +392,10 @@ nothing, which keeps the address until the old daemon exits - fine for an
 address nothing else wants, but a successor binding the same port fails to
 start until then. Hold the listening socket in a `Mutex<Option<TcpListener>>`
 and drop it in `close`, as `TcpSocketListener` does. The daemon never calls
-`accept` or `wake` again after `close`.
+`accept` or `wake` again after `close`, and never calls `close` while a `wake`
+is still running - whichever thread asked the daemon to stop - so a `wake`
+cannot reach a successor that has taken the address over. In return `wake` has
+to return on its own: connect with a timeout, never wait for `close`.
 
 `StreamTransport` wraps anything `Read + Write + Send` in the same
 newline-delimited JSON-RPC framing. It is honest about what an opaque stream

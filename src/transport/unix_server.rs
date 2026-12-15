@@ -30,9 +30,9 @@ use crate::server::{Server, ServerConfig};
 use crate::socket::{SocketLock, ensure_private_parent_dir, owned_by_current_user};
 use crate::transport::control::DaemonCtl;
 use crate::transport::daemon_state::{
-    ActiveGuard, Admission, BusyCheck, ConnState, DrainHook, Listeners, Shared, admit, describe,
-    flag_shutdown, idle_watcher, mark_released, release, request_shutdown, shutdown_requested,
-    wait_for_connections, wake_listeners,
+    ActiveGuard, Admission, BusyCheck, ConnState, DrainHook, Listeners, Shared, admit,
+    close_listeners, describe, flag_shutdown, idle_watcher, mark_released, release,
+    request_shutdown, shutdown_requested, wait_for_connections, wake_listeners,
 };
 use crate::transport::daemonize::{daemonize_fork, redirect_stdio_to_devnull};
 use crate::transport::drain::DrainTransport;
@@ -449,8 +449,8 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
 
         // The idle watcher is waiting on the same flag `serve_listeners` has
         // already set on its way back here, whatever ended the daemon - so
-        // this only has to wait for it. Before the listeners close: if it was
-        // the one that raised the flag, it may still be knocking on them.
+        // this only has to wait for it, and an application `busy_check` it is
+        // running finishes before the path is given up.
         if let Some(w) = watcher {
             let _ = w.join();
         }
@@ -464,10 +464,13 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
         // which a successor may bind. All of it under the claim, and none of
         // it ever again - so this daemon's exit cannot touch a successor's
         // files.
+        //
+        // A `stop` or a signal may still be knocking on the listeners - the
+        // thread that raised the flag is not one this joins. Closing waits
+        // for that knock to finish and stops any later one from starting, so
+        // no knock reaches an address once it is given back.
         let _ = std::fs::remove_file(&socket_path);
-        for listener in &listeners {
-            listener.close();
-        }
+        close_listeners(&shared, &listeners);
         if let Some(hook) = on_drain {
             run_drain_hook(&hook);
         }
@@ -571,7 +574,7 @@ where
     // chance for a wake that failed - which is safe here, and only here:
     // the path has not been released, so every address is still ours.
     flag_shutdown(shared);
-    wake_listeners(extra);
+    wake_listeners(shared, extra);
     for handle in accepting {
         let _ = handle.join();
     }
@@ -787,6 +790,10 @@ fn prepare_socket_path(path: &Path, _claim: &SocketLock) -> Result<()> {
 #[cfg(test)]
 #[path = "unix_server_drain_tests.rs"]
 mod drain_tests;
+
+#[cfg(test)]
+#[path = "unix_server_knock_tests.rs"]
+mod knock_tests;
 
 #[cfg(test)]
 mod tests {

@@ -46,6 +46,7 @@ const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
 /// use sml_mcps::{Listener, StreamTransport, Transport};
 /// use std::io;
 /// use std::net::{SocketAddr, TcpListener, TcpStream};
+/// use std::time::Duration;
 ///
 /// # struct Acceptor;
 /// # impl Acceptor { fn handshake(&self, s: TcpStream) -> io::Result<TcpStream> { Ok(s) } }
@@ -65,7 +66,7 @@ const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
 ///     }
 ///
 ///     fn wake(&self) -> io::Result<()> {
-///         TcpStream::connect(self.addr).map(|_| ())
+///         TcpStream::connect_timeout(&self.addr, Duration::from_secs(1)).map(|_| ())
 ///     }
 ///
 ///     fn describe(&self) -> String {
@@ -86,7 +87,12 @@ const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
 /// - [`wake`](Self::wake) **must** make a thread parked in `accept` return,
 ///   because the daemon joins its accept threads on the way out. A listener
 ///   that cannot be woken is a daemon that cannot exit. Connecting to yourself
-///   is the usual way, and is what both built-in listeners do.
+///   is the usual way, and is what both built-in listeners do. It may be
+///   called from any thread that asks the daemon to stop - the idle watcher,
+///   the connection answering a `stop`, the signal watcher - and it must
+///   return on its own, promptly: connect with a timeout, as
+///   [`TcpSocketListener`] does. The daemon gives its addresses back only once
+///   every `wake` already under way has returned.
 /// - [`close`](Self::close) **should** give the listener's address back. A
 ///   daemon told to stop hands its socket path to a successor straight away,
 ///   while it finishes serving the sessions it has; a successor that listens
@@ -95,6 +101,12 @@ const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
 ///   exits - so a successor binding it fails for as long as the old daemon
 ///   is still finishing a call. Drop the listening socket here instead:
 ///   holding it in a `Mutex<Option<_>>` is enough.
+/// - `wake` and `close` never overlap, and nothing calls `wake` after
+///   `close`: the daemon waits for a `wake` under way to return before it
+///   closes any listener it was given, and starts none once closing has
+///   begun. So a `wake` that connects to its address cannot reach a
+///   successor that has taken that address over - but a `wake` that waits
+///   for `close` waits forever.
 /// - All of them are called from threads other than the one that built the
 ///   listener, hence `Send + Sync`.
 pub trait Listener: Send + Sync + 'static {
@@ -121,10 +133,12 @@ pub trait Listener: Send + Sync + 'static {
     ///
     /// Called once, when the daemon releases its socket path at the start of
     /// a drain: every accept loop has stopped by then, so nothing is in
-    /// [`accept`](Self::accept) and nothing will call it again. Connections
-    /// already accepted are not this listener's any more and carry on.
-    /// Connections still waiting in the listen backlog are turned away, which
-    /// their clients see at once rather than when the daemon exits.
+    /// [`accept`](Self::accept) and nothing will call it again; any
+    /// [`wake`](Self::wake) under way has returned, and none will follow.
+    /// Connections already accepted are not this listener's any more and
+    /// carry on. Connections still waiting in the listen backlog are turned
+    /// away, which their clients see at once rather than when the daemon
+    /// exits.
     ///
     /// The default does nothing: the address is held until the process
     /// exits. Fine for an address nothing else will want; a successor that

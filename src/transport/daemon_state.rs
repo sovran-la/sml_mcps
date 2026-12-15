@@ -18,6 +18,9 @@ use crate::types::{McpError, Result};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+mod knock;
+pub(crate) use knock::{close_listeners, flag_shutdown, request_shutdown, wake_listeners};
+
 /// Asks the application whether it still has work in hand.
 ///
 /// See [`UnixServer::busy_check`](crate::UnixServer::busy_check). Shared rather than owned because the idle
@@ -58,6 +61,11 @@ pub(crate) struct ConnState {
     /// Set once the daemon has given up its socket path: the socket file and
     /// PID file are gone and the claim is released, so a successor may bind.
     pub(crate) released: bool,
+    /// Set when the daemon starts closing its listeners: no knock starts
+    /// after this (see [`close_listeners`]).
+    pub(crate) closing: bool,
+    /// Knocks under way - threads inside some listener's `wake`.
+    pub(crate) knocking: usize,
 }
 
 /// What became of a connection that has just been accepted.
@@ -132,50 +140,6 @@ impl Drop for ActiveGuard {
             state.active = state.active.saturating_sub(1);
             cv.notify_all();
         }
-    }
-}
-
-/// Ask the daemon to stop, and unpark anything waiting for a client.
-///
-/// The signal watcher and the accept loops on their way out go through here,
-/// and the idle watcher raises the same flag through [`ConnState::idle_out`]
-/// and knocks through the same [`wake_listeners`], so "stop the daemon" is
-/// one code path that knows about every listener rather than three that each
-/// know about the socket path.
-///
-/// The flag goes up before the knocking, so a connection a `wake` produces is
-/// refused by the accept loop rather than served.
-///
-/// Only the request that raises the flag knocks. By the time a later one
-/// arrives - a second `stop`, a signal after a `stop` - the accept loops have
-/// been woken already, and the daemon may have released its socket path to a
-/// successor: a knock then would land on the successor's socket.
-pub(crate) fn request_shutdown(shared: &Shared, listeners: &[Arc<dyn Listener>]) {
-    if flag_shutdown(shared) {
-        wake_listeners(listeners);
-    }
-}
-
-/// Raise the shutdown flag, and say whether this call was the one that
-/// raised it. A poisoned lock answers `true`: nobody can tell whether the flag
-/// is up, and the caller had better knock, so nothing is left parked.
-pub(crate) fn flag_shutdown(shared: &Shared) -> bool {
-    let (lock, cv) = &**shared;
-    let Ok(mut state) = lock.lock() else {
-        return true;
-    };
-    let first = !state.shutdown;
-    state.shutdown = true;
-    cv.notify_all();
-    first
-}
-
-/// Unpark every listener's `accept`, with the state lock released: a `wake`
-/// is a connection the accept loop has to take that lock to refuse. One
-/// listener that cannot be woken does not stop the others.
-pub(crate) fn wake_listeners(listeners: &[Arc<dyn Listener>]) {
-    for listener in listeners {
-        let _ = listener.wake();
     }
 }
 
@@ -351,7 +315,7 @@ pub(crate) fn idle_watcher(
         cv.notify_all();
         drop(state);
 
-        wake_listeners(&listeners);
+        wake_listeners(&shared, &listeners);
         return;
     }
 }

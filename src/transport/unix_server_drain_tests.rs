@@ -11,22 +11,22 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
 /// How long "still open" is watched for before it counts as true.
-const WATCH: Duration = Duration::from_millis(750);
+pub(super) const WATCH: Duration = Duration::from_millis(750);
 
 /// A latch the test opens: whoever waits on it blocks until then, and says
 /// so as it starts waiting.
-struct Gate {
+pub(super) struct Gate {
     entered: Mutex<Sender<()>>,
     open: Mutex<Receiver<()>>,
 }
 
 /// The test's end of a [`Gate`].
-struct Handle {
+pub(super) struct Handle {
     entered: Receiver<()>,
-    open: Sender<()>,
+    pub(super) open: Sender<()>,
 }
 
-fn gate() -> (Arc<Gate>, Handle) {
+pub(super) fn gate() -> (Arc<Gate>, Handle) {
     let (entered_tx, entered) = channel();
     let (open, open_rx) = channel();
     let gate = Gate {
@@ -37,14 +37,14 @@ fn gate() -> (Arc<Gate>, Handle) {
 }
 
 impl Gate {
-    fn pass(&self) {
+    pub(super) fn pass(&self) {
         let _ = self.entered.lock().unwrap().send(());
         let _ = self.open.lock().unwrap().recv();
     }
 }
 
 impl Handle {
-    fn wait_entered(&self) {
+    pub(super) fn wait_entered(&self) {
         self.entered
             .recv_timeout(Duration::from_secs(20))
             .expect("nothing reached the gate");

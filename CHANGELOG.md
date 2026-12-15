@@ -29,7 +29,11 @@ session has to reconnect for it. All additions; nothing existing changes shape.
   it on every listener at release, so a successor can bind the same address
   while the old daemon finishes. `TcpSocketListener` gives its port back
   there. A hand-written listener that keeps the default keeps its address
-  until the daemon exits, as before.
+  until the daemon exits, as before. `close` never runs while a `wake` is
+  still under way, from whichever thread asked the daemon to stop, and no
+  `wake` follows it - so a knock never lands on a successor that has taken the
+  address over. A `wake` must therefore return on its own (connect with a
+  timeout), never wait for `close`.
 - The daemon's exit no longer removes anything: its PID file, socket and claim
   are released at the start of the drain, under the claim, so a successor's
   files are never touched.

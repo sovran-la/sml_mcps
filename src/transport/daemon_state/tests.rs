@@ -97,6 +97,7 @@ fn test_shutdown_requested_reads_the_shared_flag() {
 // Shutting down: `shutdown` has how, `idle_watcher` has when.
 //
 mod idle_watcher;
+mod knock;
 mod shutdown;
 
 /// A listener that never accepts anything and remembers being woken.
