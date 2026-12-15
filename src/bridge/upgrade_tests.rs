@@ -60,12 +60,18 @@ impl Fixture {
 }
 
 /// A real daemon on the fixture's socket, served on a thread.
+///
+/// Returns once the daemon is listening *and* has published its own identity
+/// record. It writes that record after it starts listening, so a fixture
+/// record written any earlier could be overwritten by the daemon's - naming
+/// the test binary, whose age decides the verdict instead of the fixture's.
 fn serve(socket: &Path) -> thread::JoinHandle<Result<()>> {
     let path = socket.to_path_buf();
     let daemon =
         thread::spawn(move || UnixServer::<()>::new(ServerConfig::default()).serve(&path, |_| ()));
+    let record = identity_path_for(socket);
     let deadline = Instant::now() + Duration::from_secs(20);
-    while UnixStream::connect(socket).is_err() {
+    while UnixStream::connect(socket).is_err() || !record.exists() {
         assert!(Instant::now() < deadline, "the daemon never came up");
         thread::sleep(Duration::from_millis(10));
     }
