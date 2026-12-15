@@ -127,8 +127,7 @@ fn a_connection_with_a_request_in_flight_stays_open_until_it_is_answered() {
     writer.write(&response(1)).unwrap();
     assert_eq!(client.read().unwrap(), response(1));
 
-    daemon.set_read_timeout(None).unwrap();
-    assert!(matches!(daemon.read(), Err(McpError::TransportClosed)));
+    assert!(closes(&mut daemon), "answered: the drain closes it");
 }
 
 #[test]
@@ -143,7 +142,7 @@ fn a_message_that_has_arrived_is_read_before_the_drain_closes_anything() {
     // connection closes only once it has been answered.
     assert_eq!(daemon.read().unwrap(), request(5));
     daemon.write(&response(5)).unwrap();
-    assert!(matches!(daemon.read(), Err(McpError::TransportClosed)));
+    assert!(closes(&mut daemon), "answered: the drain closes it");
 }
 
 /// A store holding one task, created through `create` with `ttl`.
