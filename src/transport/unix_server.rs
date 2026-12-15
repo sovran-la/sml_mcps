@@ -447,6 +447,14 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
         // SIGTERM or SIGINT is a second request to stop, and terminates.
         signals.draining();
 
+        // The idle watcher is waiting on the same flag `serve_listeners` has
+        // already set on its way back here, whatever ended the daemon - so
+        // this only has to wait for it. Before the listeners close: if it was
+        // the one that raised the flag, it may still be knocking on them.
+        if let Some(w) = watcher {
+            let _ = w.join();
+        }
+
         // Accepting has stopped everywhere, whatever stopped it. Give the
         // path up: first the socket file, so nobody new connects into a
         // backlog that will never be served; then every listener, which turns
@@ -469,13 +477,6 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
         let _ = std::fs::remove_file(&identity_path);
         drop(claim);
         mark_released(&shared);
-
-        // The idle watcher is waiting on the same flag `serve_listeners` has
-        // already set on its way back here, whatever ended the daemon - so
-        // this only has to wait for it.
-        if let Some(w) = watcher {
-            let _ = w.join();
-        }
 
         // And the drain itself: every connection closes at its next idle
         // point, and the daemon leaves with the last.
