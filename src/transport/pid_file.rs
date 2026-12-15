@@ -17,8 +17,14 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn write_pid_file(path: &Path) -> Result<()> {
+    write_private_file(path, format!("{}\n", std::process::id()).as_bytes())
+}
+
+/// Publish `contents` at `path` the way the PID file is published: private to
+/// this user, synced, and renamed into place whole.
+pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
     let mut pending = PendingPid::create(path)?;
-    writeln!(pending.file, "{}", std::process::id())?;
+    pending.file.write_all(contents)?;
     pending.publish(path)?;
     Ok(())
 }

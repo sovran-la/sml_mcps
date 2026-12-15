@@ -22,7 +22,13 @@ pub(crate) mod daemon_state;
 mod alone;
 
 #[cfg(unix)]
+pub(crate) mod control;
+
+#[cfg(unix)]
 mod daemonize;
+
+#[cfg(unix)]
+pub(crate) mod drain;
 
 #[cfg(unix)]
 mod listener;
@@ -57,6 +63,9 @@ pub(crate) use listener::UnixSocketListener;
 
 #[cfg(unix)]
 pub use unix::UnixTransport;
+
+#[cfg(unix)]
+pub use control::{STOP_TIMEOUT, StopOutcome, stop_daemon};
 
 #[cfg(unix)]
 pub use unix_server::{DEFAULT_MAX_CONNECTIONS, UnixServer};

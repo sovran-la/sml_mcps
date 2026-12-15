@@ -85,3 +85,6 @@ pub use socket::user_socket_path;
 
 #[cfg(unix)]
 pub use transport::{Listener, TcpSocketListener, UnixServer, UnixTransport};
+
+#[cfg(unix)]
+pub use transport::{StopOutcome, stop_daemon};

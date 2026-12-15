@@ -126,6 +126,23 @@ impl UnixSocketListener {
     }
 }
 
+impl UnixSocketListener {
+    /// Close every connection still waiting to be accepted.
+    ///
+    /// Called once the daemon has stopped accepting and unlinked the socket,
+    /// so no more can arrive: a client that connected in the moment before is
+    /// told at once, by end-of-file, rather than left waiting on a backlog
+    /// nobody will serve until the daemon exits. A shim reconnects from there.
+    pub(crate) fn refuse_backlog(&self) {
+        if self.listener.set_nonblocking(true).is_err() {
+            return;
+        }
+        while let Ok((stream, _)) = self.listener.accept() {
+            drop(stream);
+        }
+    }
+}
+
 impl Listener for UnixSocketListener {
     fn accept(&self) -> io::Result<Box<dyn Transport>> {
         let (stream, _addr) = self.listener.accept()?;

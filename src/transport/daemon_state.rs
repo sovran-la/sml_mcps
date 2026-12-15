@@ -25,6 +25,11 @@ use std::time::Duration;
 /// both.
 pub(crate) type BusyCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// The application's last word before the daemon gives up its socket path.
+///
+/// See [`UnixServer::on_drain`](crate::UnixServer::on_drain).
+pub(crate) type DrainHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Connection bookkeeping, shared by every accept loop and both watchers.
 pub(crate) type Shared = Arc<(Mutex<ConnState>, Condvar)>;
 
@@ -45,7 +50,14 @@ pub(crate) struct ConnState {
     /// "a new client arrived and left during my timeout window".
     pub(crate) generation: u64,
     /// Set when the server should stop accepting and exit.
+    ///
+    /// Exit is a drain: connections already being served carry on until each
+    /// is idle (see [`DrainTransport`](crate::transport::drain::DrainTransport)),
+    /// and the daemon leaves when the last of them has gone.
     pub(crate) shutdown: bool,
+    /// Set once the daemon has given up its socket path: the socket file and
+    /// PID file are gone and the claim is released, so a successor may bind.
+    pub(crate) released: bool,
 }
 
 /// What became of a connection that has just been accepted.
@@ -194,6 +206,51 @@ pub(crate) fn release(shared: &Shared) {
 pub(crate) fn shutdown_requested(shared: &Shared) -> bool {
     let (lock, _) = &**shared;
     lock.lock().map(|state| state.shutdown).unwrap_or(true)
+}
+
+/// Record that the socket path has been given up, and wake anyone waiting
+/// for that - the connection that asked for the drain, which answers only
+/// once a successor could bind.
+pub(crate) fn mark_released(shared: &Shared) {
+    let (lock, cv) = &**shared;
+    if let Ok(mut state) = lock.lock() {
+        state.released = true;
+        cv.notify_all();
+    }
+}
+
+/// Block until [`mark_released`] has been called.
+///
+/// A poisoned lock ends the wait: nothing will ever be able to set the flag.
+pub(crate) fn wait_released(shared: &Shared) {
+    let (lock, cv) = &**shared;
+    let Ok(mut state) = lock.lock() else {
+        return;
+    };
+    while !state.released {
+        state = match cv.wait(state) {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+    }
+}
+
+/// Block until every connection has finished.
+///
+/// No deadline, by design: a drain lets each connection finish what it is
+/// doing, and [`ActiveGuard`] is what tells us it has. A daemon that must go
+/// sooner is sent a second SIGTERM, which terminates it.
+pub(crate) fn wait_for_connections(shared: &Shared) {
+    let (lock, cv) = &**shared;
+    let Ok(mut state) = lock.lock() else {
+        return;
+    };
+    while state.active > 0 {
+        state = match cv.wait(state) {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+    }
 }
 
 /// Idle watcher thread. Sleeps until the daemon has been idle (zero

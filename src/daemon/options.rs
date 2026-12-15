@@ -3,7 +3,7 @@
 //! one place it is handed to the daemon.
 
 use crate::bridge::transform::ShimTransform;
-use crate::transport::daemon_state::BusyCheck;
+use crate::transport::daemon_state::{BusyCheck, DrainHook};
 use crate::transport::{Listener, UnixServer};
 use crate::types::{JsonRpcMessage, Result};
 use std::fmt;
@@ -72,6 +72,7 @@ pub struct DaemonOptions {
     max_connections: Option<usize>,
     listeners: Vec<ListenerEntry>,
     busy_check: Option<BusyCheck>,
+    on_drain: Option<DrainHook>,
     pub(super) shim_transform: Option<ShimTransform>,
 }
 
@@ -88,6 +89,7 @@ impl DaemonOptions {
             max_connections: None,
             listeners: Vec::new(),
             busy_check: None,
+            on_drain: None,
             shim_transform: None,
         }
     }
@@ -179,6 +181,19 @@ impl DaemonOptions {
         self
     }
 
+    /// Run `hook` when the daemon starts to drain, before a successor can
+    /// start - the place to flush state the next daemon will read.
+    ///
+    /// See [`UnixServer::on_drain`], which this is passed straight through to,
+    /// for when it runs and what it overlaps with.
+    pub fn on_drain<F>(mut self, hook: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.on_drain = Some(Arc::new(hook));
+        self
+    }
+
     /// Rewrite each message the MCP client sends before the shim forwards it
     /// to the daemon. Default: forward every message as it was read.
     ///
@@ -241,6 +256,9 @@ impl DaemonOptions {
         if let Some(is_busy) = self.busy_check {
             daemon = daemon.shared_busy_check(is_busy);
         }
+        if let Some(hook) = self.on_drain {
+            daemon = daemon.shared_on_drain(hook);
+        }
         for listener in resolve(self.listeners)? {
             daemon = daemon.shared_listener(listener);
         }
@@ -288,6 +306,7 @@ impl fmt::Debug for DaemonOptions {
             .field("deferred_listeners", &deferred)
             .field("listeners", &bound)
             .field("busy_check", &self.busy_check.is_some())
+            .field("on_drain", &self.on_drain.is_some())
             .field("shim_transform", &self.shim_transform.is_some())
             .finish()
     }
