@@ -6,7 +6,10 @@
 //! for a successor, never a daemon still running its drain hook. "What it is doing" is visible on the wire: a request the
 //! client sent and the server has not answered yet - which covers a tool call
 //! waiting on an elicitation, since that tool call is unanswered until the
-//! elicitation is - plus any task still running in the connection's store. A
+//! elicitation is - plus any task in the connection's store that the client
+//! is still owed something for: one still running, or one that has finished
+//! and whose result the client has not fetched yet (until that result
+//! expires; see [`TaskStore::owed`]). A
 //! connection with none of those is idle, and the next time the server loop
 //! asks it for a message once the daemon has released its path, it answers
 //! with end-of-stream instead. The loop ends as it does for a client that hung up,
@@ -108,8 +111,9 @@ pub(crate) struct DrainTransport {
     inner: Box<dyn Transport>,
     ledger: SharedLedger,
     shared: Shared,
-    /// The connection's task store, if tasks are enabled: a running task is
-    /// work in hand, even with no request outstanding.
+    /// The connection's task store, if tasks are enabled: a running task, or
+    /// a finished one whose result has not been fetched, is work in hand even
+    /// with no request outstanding - the store goes with the connection.
     tasks: Option<Arc<TaskStore>>,
     /// Present on connections that may ask the daemon to drain.
     control: Option<Arc<DaemonCtl>>,
@@ -149,7 +153,7 @@ impl DrainTransport {
         let busy = self
             .tasks
             .as_ref()
-            .is_some_and(|tasks| tasks.running().map(|n| n > 0).unwrap_or(false));
+            .is_some_and(|tasks| tasks.owed().map(|n| n > 0).unwrap_or(false));
         idle && !busy && released(&self.shared)
     }
 

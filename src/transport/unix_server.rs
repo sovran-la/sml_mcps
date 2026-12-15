@@ -247,9 +247,10 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
     /// releases its claim on the path, and only then lets a new daemon bind
     /// there. Then it lets every connection it already has finish what it is
     /// doing - a tool call in progress, one waiting on an elicitation, a
-    /// running task - and closes each at its next idle point, and exits when
-    /// the last has gone. There is no deadline on that; a second SIGTERM
-    /// terminates.
+    /// running task, a finished task whose result the client has not fetched
+    /// yet (for as long as that result's TTL keeps it) - and closes each at
+    /// its next idle point, and exits when the last has gone. There is no
+    /// deadline on that; a second SIGTERM terminates.
     ///
     /// So the hook is the place to flush state the successor will read, and
     /// to stop writing state only one process may write:

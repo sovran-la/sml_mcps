@@ -247,6 +247,11 @@ struct TaskRecord {
     /// here. Set by [`TaskRecord::terminate`] and nothing else, so it is
     /// `Some` exactly when the status is terminal.
     finished_at: Option<SystemTime>,
+    /// Whether the requestor has been handed the outcome - by `tasks/result`,
+    /// or, for a task it cancelled, by the cancel's answer. A finished task
+    /// whose outcome nobody has collected is still something the requestor is
+    /// owed; see [`TaskStore::owed`].
+    delivered: bool,
     /// Cooperative cancellation flag, observed by the running tool.
     cancelled: Arc<AtomicBool>,
     /// The authorization context this task belongs to.
@@ -285,6 +290,15 @@ impl TaskRecord {
         now.duration_since(finished_at)
             .map(|elapsed| elapsed >= Duration::from_millis(ttl))
             .unwrap_or(false)
+    }
+
+    /// Hand over a finished task's outcome, and remember it was handed over.
+    fn collect(&mut self, task_id: &str) -> Result<TaskOutcome> {
+        let outcome = self.outcome.clone().ok_or_else(|| {
+            McpError::Internal(format!("task {task_id} is terminal but has no result"))
+        })?;
+        self.delivered = true;
+        Ok(outcome)
     }
 
     /// Move to a terminal status, starting the retention clock.
@@ -400,6 +414,23 @@ impl TaskStore {
             .count())
     }
 
+    /// How many tasks the requestor is still owed something for: running, or
+    /// finished with an outcome nobody has fetched yet and not yet expired.
+    ///
+    /// What a draining daemon keeps a connection open for. A finished task's
+    /// result lives in this store, which is the connection's, so closing the
+    /// connection before the client has collected it loses it - while the
+    /// task's TTL says it should have been kept. The TTL bounds the wait: an
+    /// unfetched result stops counting once it has expired.
+    pub(crate) fn owed(&self) -> Result<usize> {
+        let mut tasks = self.lock()?;
+        Self::sweep(&mut tasks, SystemTime::now());
+        Ok(tasks
+            .values()
+            .filter(|record| !record.task.status.is_terminal() || !record.delivered)
+            .count())
+    }
+
     /// Create a task in `working` status and return its wire form.
     ///
     /// The record exists before this returns, which is what lets the caller
@@ -455,6 +486,7 @@ impl TaskStore {
                 task: task.clone(),
                 outcome: None,
                 finished_at: None,
+                delivered: false,
                 cancelled: cancelled.clone(),
                 owner,
             },
@@ -608,6 +640,9 @@ impl TaskStore {
         // the spec requires.
         // The TTL starts counting now, as it does for `finish`.
         record.cancelled.store(true, Ordering::SeqCst);
+        // The requestor asked for this, and the answer tells it so: there is
+        // no result it is still waiting to collect.
+        record.delivered = true;
         record.task.status_message = Some("The task was cancelled by request.".into());
         record.terminate(
             TaskStatus::Cancelled,
@@ -635,19 +670,13 @@ impl TaskStore {
         Self::sweep(&mut tasks, SystemTime::now());
 
         let record = tasks
-            .get(task_id)
+            .get_mut(task_id)
             .filter(|record| record.belongs_to(requestor))
             .ok_or_else(|| not_found(task_id))?;
         if !record.task.status.is_terminal() {
             return Ok(None);
         }
-        record
-            .outcome
-            .clone()
-            .ok_or_else(|| {
-                McpError::Internal(format!("task {task_id} is terminal but has no result"))
-            })
-            .map(Some)
+        record.collect(task_id).map(Some)
     }
 
     /// Block until the task is terminal, then return its outcome.
@@ -688,13 +717,11 @@ impl TaskStore {
             Self::sweep(&mut tasks, SystemTime::now());
 
             let record = tasks
-                .get(task_id)
+                .get_mut(task_id)
                 .filter(|record| record.belongs_to(requestor))
                 .ok_or_else(|| not_found(task_id))?;
             if record.task.status.is_terminal() {
-                return record.outcome.clone().ok_or_else(|| {
-                    McpError::Internal(format!("task {task_id} is terminal but has no result"))
-                });
+                return record.collect(task_id);
             }
 
             let slice = match deadline {
@@ -873,6 +900,10 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
+
+#[cfg(test)]
+#[path = "tasks_owed_tests.rs"]
+mod owed_tests;
 
 #[cfg(test)]
 mod tests {

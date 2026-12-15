@@ -218,28 +218,88 @@ fn a_message_that_has_arrived_is_read_before_the_drain_closes_anything() {
     assert!(matches!(daemon.read(), Err(McpError::TransportClosed)));
 }
 
-#[test]
-fn a_running_task_keeps_its_connection_open() {
-    let shared = shared();
+/// A store holding one task, created through `create` with `ttl`.
+fn store_with_task(ttl: Option<u64>) -> (Arc<TaskStore>, String) {
     let store = Arc::new(TaskStore::new(TaskConfig::default()));
-    let (task, _cancelled) = store.create(None, None).unwrap();
-    let (mut daemon, _client) = pair(&shared, Some(store.clone()), None);
+    let (task, _cancelled) = store.create(ttl, None).unwrap();
+    (store, task.task_id)
+}
 
-    drain(&shared);
-    daemon.set_read_timeout(Some(POLL * 2)).unwrap();
-    assert!(
-        matches!(daemon.read(), Err(McpError::Timeout(_))),
-        "a task still running is work in hand"
-    );
-
+fn complete(store: &TaskStore, id: &str) {
     store
         .finish(
-            &task.task_id,
+            id,
             TaskStatus::Completed,
             TaskOutcome::Value(serde_json::json!({})),
         )
         .unwrap();
+}
+
+/// Whether the connection is still open after a couple of slices.
+fn stays_open(daemon: &mut DrainTransport) -> bool {
+    daemon.set_read_timeout(Some(POLL * 2)).unwrap();
+    let open = matches!(daemon.read(), Err(McpError::Timeout(_)));
     daemon.set_read_timeout(None).unwrap();
+    open
+}
+
+#[test]
+fn a_task_keeps_its_connection_open_until_its_result_is_fetched() {
+    // The store is the connection's: closing the connection before the client
+    // has collected a finished task's result loses that result, which the
+    // task's TTL says should still be there.
+    let shared = shared();
+    let (store, task) = store_with_task(None);
+    let (mut daemon, _client) = pair(&shared, Some(store.clone()), None);
+    drain(&shared);
+
+    assert!(stays_open(&mut daemon), "a running task is work in hand");
+
+    complete(&store, &task);
+    assert!(
+        stays_open(&mut daemon),
+        "finished but not fetched: the client is still owed its result"
+    );
+
+    // What `tasks/result` does.
+    assert!(store.try_result(&task, None).unwrap().is_some());
+    assert!(matches!(daemon.read(), Err(McpError::TransportClosed)));
+}
+
+#[test]
+fn a_result_blocked_for_is_fetched_too() {
+    // `tasks/result` on a transport that cannot pump blocks on the store.
+    let shared = shared();
+    let (store, task) = store_with_task(None);
+    let (mut daemon, _client) = pair(&shared, Some(store.clone()), None);
+    drain(&shared);
+
+    complete(&store, &task);
+    store.await_result(&task, None, None).unwrap();
+    assert!(matches!(daemon.read(), Err(McpError::TransportClosed)));
+}
+
+#[test]
+fn an_expired_result_no_longer_holds_its_connection() {
+    // The TTL bounds the wait: no forced deadline, but no result kept past
+    // the point the store itself would have dropped it.
+    let shared = shared();
+    let (store, task) = store_with_task(Some(0));
+    let (mut daemon, _client) = pair(&shared, Some(store.clone()), None);
+    drain(&shared);
+
+    complete(&store, &task);
+    assert!(matches!(daemon.read(), Err(McpError::TransportClosed)));
+}
+
+#[test]
+fn a_cancelled_task_owes_its_client_nothing() {
+    let shared = shared();
+    let (store, task) = store_with_task(None);
+    let (mut daemon, _client) = pair(&shared, Some(store.clone()), None);
+    drain(&shared);
+
+    store.cancel(&task, None).unwrap();
     assert!(matches!(daemon.read(), Err(McpError::TransportClosed)));
 }
 
