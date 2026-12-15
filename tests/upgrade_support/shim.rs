@@ -1,6 +1,6 @@
 //! A shim process spoken to over its stdio, as an MCP client would.
 
-use super::{PATIENCE, Scene, wait_until};
+use super::{PATIENCE, Scene, spawn, wait_until};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -20,13 +20,14 @@ pub struct Shim {
 
 impl Shim {
     pub fn start(binary: &Path, scene: &Scene) -> Self {
-        let mut child = Command::new(binary)
-            .args(["--socket", scene.socket().to_str().unwrap()])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("failed to spawn shim");
+        let mut child = spawn(
+            Command::new(binary)
+                .args(["--socket", scene.socket().to_str().unwrap()])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .expect("failed to spawn shim");
         let stdout = child.stdout.take().unwrap();
         let (tx, lines) = channel();
         thread::spawn(move || {

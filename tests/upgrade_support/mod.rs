@@ -13,10 +13,10 @@ pub use shim::*;
 
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use std::{fs, thread};
+use std::{fs, io, thread};
 
 /// How long any single step gets before the test calls it a failure.
 pub const PATIENCE: Duration = Duration::from_secs(20);
@@ -103,13 +103,14 @@ impl Scene {
     /// [`launch_daemon`](Self::launch_daemon), with `env` added to the
     /// daemon's environment.
     pub fn launch_daemon_with(&self, binary: &Path, env: &[(&str, &str)]) {
-        let mut child = Command::new(binary)
-            .args(["--daemon", "--socket", self.socket().to_str().unwrap()])
-            .envs(env.iter().copied())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = spawn(
+            Command::new(binary)
+                .args(["--daemon", "--socket", self.socket().to_str().unwrap()])
+                .envs(env.iter().copied())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
         let status = wait_until("the launcher to return", || child.try_wait().unwrap());
         assert!(status.success(), "the launcher exited with {status}");
     }
@@ -161,4 +162,26 @@ pub fn wait_for_exit(pid: i32) {
     wait_until(&format!("pid {pid} to exit"), || {
         (!alive(pid)).then_some(())
     });
+}
+
+/// `command.spawn()`, retried while the binary is busy being written.
+///
+/// [`Scene::copy_binary`] holds a writable descriptor on the copy while it
+/// fills it, and any other test thread that forks in that moment hands the
+/// child a duplicate, which lives until the child execs. On Linux, exec of a
+/// file somebody holds open for writing fails with `ETXTBSY`, so a test that
+/// spawns its fresh copy straight away can lose that race. It clears within
+/// milliseconds; anything else is returned as it came.
+pub fn spawn(command: &mut Command) -> io::Result<Child> {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match command.spawn() {
+            Err(e)
+                if e.kind() == io::ErrorKind::ExecutableFileBusy && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
 }
