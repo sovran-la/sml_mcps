@@ -110,3 +110,36 @@ fn a_daemon_that_cannot_bind_leaves_no_record() {
         "the claim goes with it"
     );
 }
+
+#[test]
+fn a_daemon_refused_at_the_claim_leaves_the_holders_record() {
+    // Two daemons racing to start is ordinary: one wins the claim and the
+    // other gives up. The record is published only under the claim, so the
+    // loser never touches it. Written before the claim, the loser would
+    // overwrite the winner's record and then delete it on its way out,
+    // leaving the live daemon unjudgeable until it restarts.
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("server.sock");
+
+    let (bound, go, daemon) = serve_held(&socket);
+    bound.recv().unwrap();
+    drop(go);
+    let record = identity_path_for(&socket);
+    let winner = DaemonIdentity::read(&record).expect("the winner's record");
+
+    let error = UnixServer::<()>::new(ServerConfig::default())
+        .serve(&socket, |_| ())
+        .unwrap_err();
+    assert!(error.to_string().contains("already in use"), "{error}");
+    assert_eq!(
+        DaemonIdentity::read(&record),
+        Some(winner),
+        "the loser left the winner's record alone"
+    );
+
+    assert!(matches!(
+        stop_daemon(&socket).unwrap(),
+        StopOutcome::Stopped { .. }
+    ));
+    daemon.join().unwrap().unwrap();
+}
