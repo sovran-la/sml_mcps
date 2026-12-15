@@ -163,6 +163,18 @@ fn complete(store: &TaskStore, id: &str) {
         .unwrap();
 }
 
+/// How long a connection that ought to close is given to do it. Far below
+/// any task's TTL, so a task that wrongly holds its connection open fails the
+/// test here rather than stalling it until the result expires and then
+/// passing.
+const CLOSES_WITHIN: Duration = Duration::from_secs(5);
+
+/// Whether the drain closes the connection, within [`CLOSES_WITHIN`].
+fn closes(daemon: &mut DrainTransport) -> bool {
+    daemon.set_read_timeout(Some(CLOSES_WITHIN)).unwrap();
+    matches!(daemon.read(), Err(McpError::TransportClosed))
+}
+
 /// Whether the connection is still open after a couple of slices.
 fn stays_open(daemon: &mut DrainTransport) -> bool {
     daemon.set_read_timeout(Some(POLL * 2)).unwrap();
@@ -191,7 +203,7 @@ fn a_task_keeps_its_connection_open_until_its_result_is_fetched() {
 
     // What `tasks/result` does.
     assert!(store.try_result(&task, None).unwrap().is_some());
-    assert!(matches!(daemon.read(), Err(McpError::TransportClosed)));
+    assert!(closes(&mut daemon), "nothing is owed: the drain closes it");
 }
 
 #[test]
@@ -204,7 +216,7 @@ fn a_result_blocked_for_is_fetched_too() {
 
     complete(&store, &task);
     store.await_result(&task, None, None).unwrap();
-    assert!(matches!(daemon.read(), Err(McpError::TransportClosed)));
+    assert!(closes(&mut daemon), "nothing is owed: the drain closes it");
 }
 
 #[test]
@@ -217,7 +229,7 @@ fn an_expired_result_no_longer_holds_its_connection() {
     drain(&shared);
 
     complete(&store, &task);
-    assert!(matches!(daemon.read(), Err(McpError::TransportClosed)));
+    assert!(closes(&mut daemon), "nothing is owed: the drain closes it");
 }
 
 #[test]
@@ -228,7 +240,7 @@ fn a_cancelled_task_owes_its_client_nothing() {
     drain(&shared);
 
     store.cancel(&task, None).unwrap();
-    assert!(matches!(daemon.read(), Err(McpError::TransportClosed)));
+    assert!(closes(&mut daemon), "nothing is owed: the drain closes it");
 }
 
 #[test]
