@@ -174,8 +174,10 @@ fn main() -> sml_mcps::Result<()> {
             Ok(Box::new(StreamTransport::new(secured)))
         }
 
+        // Bounded, as the `Listener` contract asks: a knock that cannot get
+        // through must not hold up the drain releasing the daemon's path.
         fn wake(&self) -> io::Result<()> {
-            TcpStream::connect(self.addr).map(|_| ())
+            TcpStream::connect_timeout(&self.addr, Duration::from_secs(1)).map(|_| ())
         }
 
         fn describe(&self) -> String {
