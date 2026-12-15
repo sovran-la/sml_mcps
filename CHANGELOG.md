@@ -73,9 +73,12 @@ session has to reconnect for it. All additions; nothing existing changes shape.
   (plus the `resources` and `prompts` variants the server declared). A client
   request the old daemon had not answered gets a `-32603` error with
   `data.reason = "connection_lost"`; a daemon request the client had not
-  answered is cancelled. At most three reconnect attempts a minute, failed
-  ones included: a failed dial or a refused replay is retried while the minute
-  has room, and a session that needs more ends with an error.
+  answered is cancelled. After a reconnect the successor's request ids are
+  rewritten for the client, and so are its `notifications/cancelled` for
+  them, so a withdrawn elicitation names the id the client saw. At most
+  three reconnect attempts a minute, failed ones included: a failed dial or a
+  refused replay is retried while the minute has room, and a session that
+  needs more ends with an error.
   `serve_daemon`'s shim uses it. `Bridge::run` and the remote `--connect` shim
   are unchanged.
 

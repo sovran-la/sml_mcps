@@ -1,5 +1,6 @@
 //! The reconnecting proxy at its edges: a transform that must apply exactly
-//! once per message, and a session with no handshake to replay.
+//! once per message, a session with no handshake to replay, and a successor
+//! cancelling its own question.
 
 use super::*;
 
@@ -67,4 +68,34 @@ fn a_session_that_never_initialized_reconnects_without_replaying_anything() {
         RequestId::Number(3),
         "and no list_changed for a client that never had lists"
     );
+}
+
+#[test]
+fn a_successors_cancelled_question_reaches_the_client_under_the_id_it_saw() {
+    let (mut h, mut old) = start(policy(3), None);
+    handshake(&mut h.client, &mut old, json!({}));
+    drop(old);
+
+    h.dialing.recv().unwrap();
+    let (next, mut new) = daemon();
+    h.dials.send(Ok(next)).unwrap();
+    accept_replay(&mut new);
+    expect_notification(&mut h.client, "notifications/tools/list_changed");
+
+    // The successor asks, numbering from the same start as the old daemon...
+    new.write(&JsonRpcMessage::request(0, "elicitation/create", None))
+        .unwrap();
+    let JsonRpcMessage::Request(asked) = h.client.read().unwrap() else {
+        panic!("expected the successor's elicitation");
+    };
+    assert_ne!(asked.id, RequestId::Number(0), "rewritten for the client");
+
+    // ...then gives up waiting, and the client must be able to tell which.
+    new.write(&JsonRpcMessage::notification(
+        "notifications/cancelled",
+        Some(json!({ "requestId": 0, "reason": "timed out" })),
+    ))
+    .unwrap();
+    let cancelled = expect_notification(&mut h.client, "notifications/cancelled").unwrap();
+    assert_eq!(cancelled["requestId"], json!(asked.id));
 }

@@ -15,7 +15,8 @@
 //!   way to the client (and back on the way in), because each daemon
 //!   connection numbers its requests from the same start and a late answer
 //!   must not be taken for an answer to the successor's request of the same
-//!   id.
+//!   id. The server's own cancellations of them are rewritten the same
+//!   way, so the client can tell which question was withdrawn.
 //! - **The handshake.** The client's `initialize` and
 //!   `notifications/initialized` are kept and replayed to the successor, and
 //!   the client is told its lists may have changed.
@@ -148,8 +149,36 @@ impl SessionLedger {
                 self.asked.insert(seen_as, (self.epoch, original));
                 Route::Forward(JsonRpcMessage::Request(request))
             }
-            JsonRpcMessage::Notification(_) => Route::Forward(message),
+            JsonRpcMessage::Notification(mut note) => {
+                if note.method == "notifications/cancelled" {
+                    self.withdrawn(note.params.as_mut());
+                }
+                Route::Forward(JsonRpcMessage::Notification(note))
+            }
         }
+    }
+
+    /// The daemon gave up on one of its own requests: name it to the client
+    /// by the id the client saw, and stop expecting an answer to it.
+    ///
+    /// Only this connection's requests: the old daemon's were cancelled when
+    /// it went, and an id the successor reuses is not theirs. A cancellation
+    /// naming nothing relayed goes as it came.
+    fn withdrawn(&mut self, params: Option<&mut Value>) {
+        let Some(params) = params else { return };
+        let Some(id) = cancelled_id(Some(params)) else {
+            return;
+        };
+        let asked = (self.epoch, id);
+        let Some(seen_as) = self
+            .asked
+            .iter()
+            .find_map(|(seen_as, entry)| (*entry == asked).then(|| seen_as.clone()))
+        else {
+            return;
+        };
+        self.asked.remove(&seen_as);
+        params["requestId"] = serde_json::json!(seen_as);
     }
 
     /// The connection is gone: what the client must be told about it.

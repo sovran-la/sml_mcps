@@ -270,3 +270,6 @@ fn the_client_hears_its_tools_changed_and_whatever_else_the_server_has() {
         ]
     );
 }
+
+#[path = "ledger_cancel_tests.rs"]
+mod cancels;
