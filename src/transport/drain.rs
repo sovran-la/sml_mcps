@@ -28,13 +28,15 @@
 //!
 //! [`Listener`]: crate::Listener
 
+mod ledger;
+
 use crate::tasks::TaskStore;
 use crate::transport::Transport;
 use crate::transport::control::{DRAIN_METHOD, DaemonCtl, named_pid, not_this_daemon};
 use crate::transport::daemon_state::{Shared, released};
-use crate::types::{JsonRpcMessage, JsonRpcRequest, McpError, RequestId, Result};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use crate::types::{JsonRpcMessage, JsonRpcRequest, McpError, Result};
+use ledger::{LedgerWriter, SharedLedger, with_ledger};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long one slice of a read may block before the drain flag is looked at
@@ -45,65 +47,6 @@ pub(crate) const POLL: Duration = Duration::from_millis(250);
 /// The last look for a message already on the wire before an idle connection
 /// is closed.
 const SWEEP: Duration = Duration::from_millis(5);
-
-/// Requests a client has sent that the server has not yet answered.
-///
-/// Counted rather than set-valued, so a client that reuses an id (which it
-/// must not, but might) cannot make the ledger forget the other one.
-#[derive(Debug, Default)]
-pub(crate) struct Ledger {
-    in_flight: HashMap<RequestId, usize>,
-}
-
-impl Ledger {
-    /// A message arrived from the client.
-    pub(crate) fn inbound(&mut self, message: &JsonRpcMessage) {
-        match message {
-            JsonRpcMessage::Request(request) => {
-                *self.in_flight.entry(request.id.clone()).or_default() += 1;
-            }
-            // A cancelled request need not be answered, and a server that
-            // follows the spec will not answer it: waiting for that answer
-            // would hold the drain open forever.
-            JsonRpcMessage::Notification(note) if note.method == "notifications/cancelled" => {
-                if let Some(id) = note
-                    .params
-                    .as_ref()
-                    .and_then(|p| p.get("requestId"))
-                    .and_then(|id| serde_json::from_value::<RequestId>(id.clone()).ok())
-                {
-                    self.in_flight.remove(&id);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// A message went out to the client.
-    pub(crate) fn outbound(&mut self, message: &JsonRpcMessage) {
-        if let JsonRpcMessage::Response(response) = message
-            && let Some(count) = self.in_flight.get_mut(&response.id)
-        {
-            *count -= 1;
-            if *count == 0 {
-                self.in_flight.remove(&response.id);
-            }
-        }
-    }
-
-    /// Nothing the client asked for is outstanding.
-    pub(crate) fn is_idle(&self) -> bool {
-        self.in_flight.is_empty()
-    }
-}
-
-type SharedLedger = Arc<Mutex<Ledger>>;
-
-fn with_ledger(ledger: &SharedLedger, f: impl FnOnce(&mut Ledger)) {
-    if let Ok(mut ledger) = ledger.lock() {
-        f(&mut ledger);
-    }
-}
 
 /// A daemon connection that ends itself at its first idle point after the
 /// daemon starts draining.
@@ -278,41 +221,6 @@ impl Transport for DrainTransport {
 
     fn set_max_message_bytes(&mut self, max: usize) {
         self.inner.set_max_message_bytes(max)
-    }
-}
-
-/// The write half of a [`DrainTransport`]: every answer the server sends,
-/// from whichever thread, is struck off the same ledger.
-struct LedgerWriter {
-    inner: Box<dyn Transport>,
-    ledger: SharedLedger,
-}
-
-impl Transport for LedgerWriter {
-    fn read(&mut self) -> Result<JsonRpcMessage> {
-        self.inner.read()
-    }
-
-    fn write(&mut self, message: &JsonRpcMessage) -> Result<()> {
-        self.inner.write(message)?;
-        with_ledger(&self.ledger, |l| l.outbound(message));
-        Ok(())
-    }
-
-    fn close(&mut self) -> Result<()> {
-        self.inner.close()
-    }
-
-    fn close_write(&mut self) -> Result<()> {
-        self.inner.close_write()
-    }
-
-    fn try_clone_writer(&self) -> Option<Box<dyn Transport>> {
-        let inner = self.inner.try_clone_writer()?;
-        Some(Box::new(LedgerWriter {
-            inner,
-            ledger: self.ledger.clone(),
-        }))
     }
 }
 

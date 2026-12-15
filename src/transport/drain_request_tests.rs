@@ -3,6 +3,7 @@
 use super::tests::{pair, shared};
 use super::*;
 use crate::transport::daemon_state::{mark_released, shutdown_requested};
+use crate::types::RequestId;
 use std::thread;
 
 #[test]

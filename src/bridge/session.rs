@@ -18,39 +18,17 @@
 //! reconnect fails, ends - with an error for every request still waiting, and
 //! for every request the client sends afterwards.
 
+pub(crate) use super::redial::{Dial, Policy};
+
 use super::SharedWriter;
 use super::ledger::{Route, SessionLedger};
+use super::redial::Reconnector;
 use super::transform::{self, ShimTransform, Verdict};
 use crate::server::{error_id, is_malformed};
 use crate::transport::Transport;
 use crate::types::{JsonRpcError, JsonRpcMessage, McpError, Result};
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
-
-/// A new connection to the daemon, starting one if need be.
-pub(crate) type Dial = Box<dyn FnMut() -> Result<Box<dyn Transport>> + Send>;
-
-/// How hard to try to keep a session alive.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Policy {
-    /// Reconnects allowed within `window`, counting attempts that failed.
-    pub(crate) reconnects: usize,
-    pub(crate) window: Duration,
-    /// How long the successor may take to answer the replayed `initialize`.
-    pub(crate) handshake: Duration,
-}
-
-impl Default for Policy {
-    fn default() -> Self {
-        Self {
-            reconnects: 3,
-            window: Duration::from_secs(60),
-            handshake: Duration::from_secs(10),
-        }
-    }
-}
 
 /// Where client messages go: the current daemon connection, or nowhere.
 struct Upstream {
@@ -63,9 +41,9 @@ struct Upstream {
 }
 
 type Slot = Arc<Mutex<Upstream>>;
-type Ledger = Arc<Mutex<SessionLedger>>;
+pub(super) type Ledger = Arc<Mutex<SessionLedger>>;
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // A panic elsewhere must not take the session's bookkeeping with it.
     mutex
         .lock()
@@ -111,11 +89,7 @@ pub(crate) fn run_session<A: Transport + 'static>(
         });
     }
 
-    let mut reconnector = Reconnector {
-        dial,
-        policy,
-        attempts: VecDeque::new(),
-    };
+    let mut reconnector = Reconnector::new(dial, policy);
     let result = forward_daemon(first, &slot, &ledger, to_client.clone(), &mut reconnector);
     let _ = to_client.clone().close_write();
     result
@@ -241,88 +215,6 @@ fn forward_daemon(
                 }
             }
         }
-    }
-}
-
-/// Dials again, within the [`Policy`].
-struct Reconnector {
-    dial: Dial,
-    policy: Policy,
-    attempts: VecDeque<Instant>,
-}
-
-impl Reconnector {
-    /// Dial until a connection completes the handshake replay or the policy
-    /// says stop. Returns the new connection's reader and writer.
-    fn reconnect(
-        &mut self,
-        ledger: &Ledger,
-        to_client: &mut SharedWriter,
-    ) -> Result<(Box<dyn Transport>, Box<dyn Transport>)> {
-        loop {
-            let now = Instant::now();
-            self.attempts
-                .retain(|at| now.duration_since(*at) < self.policy.window);
-            if self.attempts.len() >= self.policy.reconnects {
-                return Err(McpError::Internal(format!(
-                    "the daemon went away {} times within {:?}",
-                    self.attempts.len(),
-                    self.policy.window
-                )));
-            }
-            self.attempts.push_back(now);
-
-            match self.attempt(ledger, to_client) {
-                Ok(connection) => return Ok(connection),
-                Err(e) => eprintln!("sml_mcps: reconnecting to the daemon failed: {e}"),
-            }
-        }
-    }
-
-    /// One dial, and the handshake replayed on it.
-    fn attempt(
-        &mut self,
-        ledger: &Ledger,
-        to_client: &mut SharedWriter,
-    ) -> Result<(Box<dyn Transport>, Box<dyn Transport>)> {
-        let mut connection = (self.dial)()?;
-        let writer = connection.try_clone_writer().ok_or_else(|| {
-            McpError::Internal("upstream transport cannot be split for proxying".into())
-        })?;
-
-        let replay = lock(ledger).next_connection();
-        let Some(replay) = replay else {
-            return Ok((connection, writer));
-        };
-
-        connection.write(&replay.initialize)?;
-        connection.set_read_timeout(Some(self.policy.handshake))?;
-        loop {
-            match connection.read()? {
-                JsonRpcMessage::Response(response) if response.id == replay.id => {
-                    if let Some(error) = response.error {
-                        return Err(McpError::Internal(format!(
-                            "the daemon refused the replayed initialize: {}",
-                            error.message
-                        )));
-                    }
-                    break;
-                }
-                // Anything the daemon says first still belongs to the client.
-                other => {
-                    let route = lock(ledger).route_server(other);
-                    if let Route::Forward(message) = route {
-                        let _ = to_client.write(&message);
-                    }
-                }
-            }
-        }
-        connection.set_read_timeout(None)?;
-
-        if let Some(initialized) = &replay.initialized {
-            connection.write(initialized)?;
-        }
-        Ok((connection, writer))
     }
 }
 

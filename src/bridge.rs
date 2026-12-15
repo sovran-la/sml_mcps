@@ -36,6 +36,7 @@
 
 mod ledger;
 mod reconnect;
+mod redial;
 mod session;
 pub mod transform;
 mod upgrade;

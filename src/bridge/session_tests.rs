@@ -11,6 +11,7 @@ use crate::types::RequestId;
 use serde_json::{Value, json};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
 
 /// What the dialer hands back on each dial.
 type Dialed = Result<Box<dyn Transport>>;
