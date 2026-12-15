@@ -16,7 +16,9 @@ pub(super) type DeferredBind = Mutex<Box<dyn FnOnce() -> Result<Arc<dyn Listener
 pub(super) enum ListenerEntry {
     /// Bound by the caller, before the mode was known.
     Bound(Arc<dyn Listener>),
-    /// To be bound by [`DaemonOptions::configure`](super::DaemonOptions::configure), in the serving process.
+    /// To be bound by
+    /// [`DaemonOptions::configure`](super::DaemonOptions::configure), in the
+    /// serving process.
     Deferred(DeferredBind),
 }
 

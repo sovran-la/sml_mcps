@@ -75,8 +75,9 @@ session has to reconnect for it. All additions; nothing existing changes shape.
   `data.reason = "connection_lost"`; a daemon request the client had not
   answered is cancelled. At most three reconnect attempts a minute, failed
   ones included: a failed dial or a refused replay is retried while the minute
-  has room, and a session that needs more ends with an error. `serve_daemon`'s shim uses it. `Bridge::run`
-  and the remote `--connect` shim are unchanged.
+  has room, and a session that needs more ends with an error.
+  `serve_daemon`'s shim uses it. `Bridge::run` and the remote `--connect` shim
+  are unchanged.
 
 ### CLI
 

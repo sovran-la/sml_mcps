@@ -86,9 +86,8 @@ impl Bridge {
     /// three reconnect attempts a minute, and failed ones count: a dial that
     /// fails, or a successor that refuses the replayed `initialize`, is tried
     /// again while the minute has room, and a session that needs more ends
-    /// with an error. When
-    /// the *client* hangs up, the session ends as [`run`](Self::run)'s does,
-    /// and nothing reconnects.
+    /// with an error. When the *client* hangs up, the session ends as
+    /// [`run`](Self::run)'s does, and nothing reconnects.
     ///
     /// A reconnect takes whatever daemon is there: unlike the first
     /// connection, it never replaces an out-of-date one, so two builds sharing

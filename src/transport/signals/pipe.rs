@@ -18,8 +18,9 @@ pub(super) const SIGNALLED: u8 = b'x';
 /// else holds the pipe.
 pub(super) const QUIT: u8 = b'q';
 
-/// The byte [`SignalGuard::draining`](super::SignalGuard::draining) writes: the daemon has started to drain
-/// for some other reason, so the next signal is a second request to stop.
+/// The byte [`SignalGuard::draining`](super::SignalGuard::draining) writes:
+/// the daemon has started to drain for some other reason, so the next signal
+/// is a second request to stop.
 /// Stop watching and put the defaults back, as a signal would, but run
 /// nothing - the drain is already under way.
 pub(super) const DRAINING: u8 = b'd';
