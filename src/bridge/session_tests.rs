@@ -16,6 +16,17 @@ use std::time::Duration;
 /// What the dialer hands back on each dial.
 type Dialed = Result<Box<dyn Transport>>;
 
+/// The longest the test waits for any one message, as the client or as a
+/// daemon: a regression that loses a message fails the test, never hangs it.
+const READ_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The test's end of a connection, reading with [`READ_DEADLINE`].
+fn test_end(stream: UnixStream) -> UnixTransport {
+    let mut end = UnixTransport::from_stream(stream);
+    end.set_read_timeout(Some(READ_DEADLINE)).unwrap();
+    end
+}
+
 struct Harness {
     client: UnixTransport,
     session: thread::JoinHandle<Result<()>>,
@@ -30,7 +41,7 @@ fn daemon() -> (Box<dyn Transport>, UnixTransport) {
     let (session, test) = UnixStream::pair().unwrap();
     (
         Box::new(UnixTransport::from_stream(session)),
-        UnixTransport::from_stream(test),
+        test_end(test),
     )
 }
 
@@ -57,7 +68,7 @@ fn start(policy: Policy, transform: Option<ShimTransform>) -> (Harness, UnixTran
 
     (
         Harness {
-            client: UnixTransport::from_stream(client),
+            client: test_end(client),
             session,
             dials,
             dialing,
@@ -176,7 +187,7 @@ fn a_request_in_flight_when_the_daemon_closes_gets_an_error_and_the_session_carr
 
     h.client.close_write().unwrap();
     assert!(
-        new.read().is_err(),
+        matches!(new.read(), Err(McpError::TransportClosed)),
         "the client's hang-up reaches the daemon"
     );
     drop(new);

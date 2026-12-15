@@ -75,7 +75,7 @@ fn a_failed_dial_is_tried_again_and_the_session_carries_on() {
     assert_eq!(expect_response(&mut h.client).id, RequestId::Number(6));
 
     h.client.close_write().unwrap();
-    assert!(new.read().is_err());
+    assert!(matches!(new.read(), Err(McpError::TransportClosed)));
     drop(new);
     h.session.join().unwrap().unwrap();
 }
