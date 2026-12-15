@@ -82,6 +82,12 @@ impl Bridge {
     /// - messages the client sends while the shim reconnects wait, and go to
     ///   the new daemon after the replayed handshake, in order.
     ///
+    /// A client's `sml_mcps/drain` request is answered `-32601` (method not
+    /// found) and never forwarded: a daemon honours that request as a
+    /// connection's first message, and the shim's first message is its
+    /// client's, so forwarding it would let one client drain the daemon
+    /// under every other session.
+    ///
     /// A daemon that keeps going away is not chased. The shim makes at most
     /// three reconnect attempts a minute, and failed ones count: a dial that
     /// fails, or a successor that refuses the replayed `initialize`, is tried

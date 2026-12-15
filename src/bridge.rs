@@ -145,6 +145,11 @@ impl Bridge {
     ///
     /// Both transports must support [`Transport::try_clone_writer`] (stdio and
     /// unix do); a transport that doesn't yields an error.
+    ///
+    /// Everything is forwarded, including `sml_mcps/drain`, which a daemon
+    /// honours as a connection's first message: a client of `run` connected
+    /// to a daemon's Unix socket can ask it to drain.
+    /// [`run_reconnecting`](Self::run_reconnecting) refuses that request.
     pub fn run<A: Transport + 'static, B: Transport + 'static>(
         client: A,
         upstream: B,
@@ -185,7 +190,8 @@ impl Bridge {
     /// Bridge stdio (stdin/stdout) to a Unix transport.
     ///
     /// This is the complete shim binary in one call: connects CC's stdio
-    /// transport to an upstream daemon.
+    /// transport to an upstream daemon. Like [`run`](Self::run), it forwards
+    /// everything, `sml_mcps/drain` included.
     ///
     /// # Example
     /// ```ignore

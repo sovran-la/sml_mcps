@@ -195,7 +195,7 @@ fn main() -> Result<()> {
 }
 ```
 
-`auto_start` connects to a running daemon, or starts one if needed (handling stale sockets and PID files, and refusing a socket this user does not own). The shim is a transparent proxy — MCP over stdio on one side, Unix socket on the other.
+`auto_start` connects to a running daemon, or starts one if needed (handling stale sockets and PID files, and refusing a socket this user does not own). The shim is a transparent proxy — MCP over stdio on one side, Unix socket on the other. It forwards everything, including `sml_mcps/drain`, which the daemon honours as a connection's first message, so this shim's client can ask the daemon to drain; `Bridge::run_reconnecting` (below) refuses that request.
 
 `run_stdio` ends the session when the daemon goes away. For a shim whose sessions should carry on through a daemon restart or an upgrade (see *Upgrading a running daemon* below), describe the daemon instead of connecting to it, and let the bridge redial:
 
@@ -288,7 +288,9 @@ three reconnect attempts a minute, counting failed ones: a dial that fails, or
 a successor that refuses the replayed `initialize`, is tried again while the
 minute has room, and a session that needs more ends with an error rather than
 looping. The remote `--connect` shim is unchanged: it never
-starts a daemon, so it has nothing to reconnect to on its own.
+starts a daemon, so it has nothing to reconnect to on its own. A client's own
+`sml_mcps/drain` request is answered `-32601` and never forwarded, so one
+session cannot drain the daemon under the others.
 
 See `examples/graceful_upgrade.rs`, whose counter survives a restart through
 `on_drain`.
