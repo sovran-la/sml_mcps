@@ -96,6 +96,36 @@ fn a_running_daemon_is_stopped_and_its_path_released() {
 }
 
 #[test]
+fn the_path_is_released_even_while_a_child_of_the_daemon_is_starting() {
+    // A daemon that starts programs - a tool running one, say - has children
+    // that share its claim's descriptor from their fork to their exec. The
+    // answer to `stop` still means a successor can take the claim, whatever
+    // such a child is doing at that moment.
+    crate::transport::alone::alone(
+        module_path!(),
+        "the_path_is_released_even_while_a_child_of_the_daemon_is_starting",
+        || {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = socket_in(&dir);
+            let daemon = serve(&socket);
+            let child = crate::socket::claim_tests::fork_and_hold();
+
+            assert!(matches!(
+                stop_daemon(&socket).unwrap(),
+                StopOutcome::Stopped { .. }
+            ));
+            assert!(
+                SocketLock::acquire(&socket).unwrap().is_some(),
+                "the claim must be free once `stop` has its answer"
+            );
+
+            drop(child);
+            daemon.join().unwrap().unwrap();
+        },
+    );
+}
+
+#[test]
 fn stopping_twice_finds_nothing_the_second_time() {
     let dir = tempfile::tempdir().unwrap();
     let socket = socket_in(&dir);
