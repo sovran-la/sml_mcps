@@ -62,6 +62,11 @@ mod daemon;
 #[cfg(unix)]
 mod socket;
 
+/// The stable path for the running binary, for client configs and for the
+/// shim that relaunches its daemon.
+#[cfg(any(unix, feature = "cli"))]
+mod command_path;
+
 // Re-export commonly used types
 pub use pagination::{DEFAULT_PAGE_SIZE, PageState, paginate};
 pub use server::{
@@ -75,7 +80,7 @@ pub use types::*;
 pub use transport::{HttpServer, HttpTransport};
 
 #[cfg(unix)]
-pub use bridge::Bridge;
+pub use bridge::{Bridge, DaemonLauncher};
 
 #[cfg(unix)]
 pub use daemon::{DaemonOptions, LaunchMode, launch_mode, launch_mode_from};

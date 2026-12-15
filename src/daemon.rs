@@ -24,8 +24,8 @@
 //!
 //! Unix-only: gated behind `#[cfg(unix)]`, like [`UnixServer`] and [`Bridge`].
 
-use crate::bridge::Bridge;
 use crate::bridge::transform::ShimTransform;
+use crate::bridge::{Bridge, DaemonLauncher};
 use crate::remote::RemoteAddr;
 use crate::server::Server;
 use crate::socket::ensure_private_parent_dir;
@@ -226,11 +226,30 @@ impl<C: Send + Sync + 'static> Server<C> {
         I::Item: AsRef<str>,
         F: Fn(&str) -> C + Send + Sync + 'static,
     {
+        self.serve_daemon_for(args, options, context_factory, StdioTransport::new)
+    }
+
+    /// [`serve_daemon_from`](Self::serve_daemon_from) with the shim's client
+    /// supplied too, so a test can end a shim session by hanging up - which,
+    /// now that a shim outlives its daemon, is the only thing that ends one.
+    fn serve_daemon_for<I, F, T>(
+        self,
+        args: I,
+        options: DaemonOptions,
+        context_factory: F,
+        client: impl FnOnce() -> T,
+    ) -> Result<()>
+    where
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+        F: Fn(&str) -> C + Send + Sync + 'static,
+        T: Transport + 'static,
+    {
         // Decided before anything is touched: a remote shim has no business
         // with the socket path, not even creating its directory.
         let mode = parse_mode(args)?;
         if let Mode::Remote(addr) = &mode {
-            return remote_shim(addr, StdioTransport::new());
+            return remote_shim(addr, client());
         }
 
         // Before the fork, so a directory that cannot be created is reported
@@ -241,10 +260,8 @@ impl<C: Send + Sync + 'static> Server<C> {
         match mode {
             // Without a transform, the shim this always was.
             Mode::Shim => match options.shim_transform {
-                None => shim(&options.socket_path, StdioTransport::new()),
-                Some(transform) => {
-                    transformed_shim(&options.socket_path, StdioTransport::new(), transform)
-                }
+                None => shim(&options.socket_path, client()),
+                Some(transform) => transformed_shim(&options.socket_path, client(), transform),
             },
             mode => self.serve_socket(mode, options, context_factory),
         }
@@ -293,13 +310,14 @@ fn remote_shim<T: Transport + 'static>(addr: &RemoteAddr, client: T) -> Result<(
     Bridge::run(client, upstream)
 }
 
-/// Proxy `client` to the daemon on `socket_path`, starting one if none is up.
+/// Proxy `client` to the daemon on `socket_path`, starting one if none is up,
+/// and carrying the session over to its successor if it drains.
 ///
 /// Generic over the client transport only so tests can drive it without
 /// standing on the process's own stdin; [`Server::serve_daemon`] always passes
 /// [`StdioTransport`].
 fn shim<T: Transport + 'static>(socket_path: &Path, client: T) -> Result<()> {
-    Bridge::run(client, start_upstream(socket_path)?)
+    crate::bridge::run_launched(client, launcher(socket_path)?, None)
 }
 
 /// [`shim`], with `transform` applied to everything `client` sends.
@@ -308,14 +326,18 @@ fn transformed_shim<T: Transport + 'static>(
     client: T,
     transform: ShimTransform,
 ) -> Result<()> {
-    crate::bridge::run_transformed(client, start_upstream(socket_path)?, transform)
+    crate::bridge::run_launched(client, launcher(socket_path)?, Some(transform))
 }
 
-/// Connect to the daemon on `socket_path`, relaunching this executable as one
-/// if none is up.
-fn start_upstream(socket_path: &Path) -> Result<crate::transport::UnixTransport> {
+/// How to reach the daemon on `socket_path`: this executable, relaunched as
+/// one, if none is up.
+fn launcher(socket_path: &Path) -> Result<DaemonLauncher> {
     let exe = std::env::current_exe()
         .map_err(|e| McpError::Internal(format!("cannot find the running executable: {}", e)))?;
+    // Homebrew's `opt/` link rather than a versioned `Cellar/` path, when the
+    // two are the same file: a session that outlives `brew upgrade` relaunches
+    // the daemon through this path, and the keg it names may be gone by then.
+    let exe = crate::command_path::stable_command_path(&exe, crate::command_path::same_file);
 
     // Lossy conversion would spawn the daemon on a path that is not the one
     // this shim then waits to connect to, and the wait would time out with
@@ -323,7 +345,11 @@ fn start_upstream(socket_path: &Path) -> Result<crate::transport::UnixTransport>
     let exe = utf8(&exe, "the running executable")?;
     let socket = utf8(socket_path, "the socket path")?;
 
-    Bridge::auto_start(socket_path, exe, &[DAEMON_FLAG, SOCKET_FLAG, socket])
+    Ok(DaemonLauncher::new(
+        socket_path,
+        exe,
+        &[DAEMON_FLAG, SOCKET_FLAG, socket],
+    ))
 }
 
 /// A path as UTF-8, or an explanation of why it is not.

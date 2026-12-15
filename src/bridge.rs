@@ -27,10 +27,21 @@
 //! applied to each message the client sends before it is forwarded. See
 //! [`transform`] for what it is given and what a failure does.
 //!
+//! [`Bridge::run_reconnecting`] is the proxy a session can outlive its daemon
+//! through: when the daemon closes the connection, as a draining one does, the
+//! shim connects to its successor and the client carries on. That is the
+//! shim [`Server::serve_daemon`](crate::Server::serve_daemon) runs.
+//!
 //! Unix-only: gated behind `#[cfg(unix)]`.
 
+mod ledger;
+mod reconnect;
+mod session;
 pub mod transform;
 mod upgrade;
+
+pub use reconnect::DaemonLauncher;
+pub(crate) use reconnect::run_launched;
 
 use self::transform::{ShimTransform, Verdict};
 use crate::server::{error_id, is_malformed};
@@ -352,6 +363,23 @@ fn auto_start_inner(
         startup_grace,
         ready_timeout,
         true,
+    )
+}
+
+/// [`Bridge::auto_start`] without replacing an out-of-date daemon: what a
+/// shim reconnecting mid-session does. See [`upgrade`] for why.
+pub(crate) fn reconnect(
+    socket_path: &Path,
+    daemon_bin: &str,
+    daemon_args: &[&str],
+) -> Result<UnixTransport> {
+    connect_or_start(
+        socket_path,
+        daemon_bin,
+        daemon_args,
+        STARTUP_GRACE,
+        READY_TIMEOUT,
+        false,
     )
 }
 

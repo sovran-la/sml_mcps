@@ -45,7 +45,6 @@
 
 mod clients;
 mod codex_client;
-mod command_path;
 mod json_client;
 
 pub use clients::{all_clients, clients_under, home_dir};
@@ -189,7 +188,7 @@ impl ServerEntry {
     /// `PATH` - not ideal, but better than writing nothing.
     pub fn command(&self) -> String {
         std::env::current_exe()
-            .map(|exe| command_path::command_for(&exe))
+            .map(|exe| crate::command_path::command_for(&exe))
             .unwrap_or_else(|_| self.name.to_string())
     }
 
