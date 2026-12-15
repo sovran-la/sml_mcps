@@ -232,3 +232,9 @@ under the claim, nobody else can be starting, and no shim can connect before
 the bind, so every shim that connects reads the record of the daemon it
 reached - never none, and never a crashed predecessor's. A daemon that fails
 to start removes it before its claim goes, like everything else it owns.
+
+Releasing the claim unlocks the `flock` before closing its descriptor. A child
+the daemon is starting at that moment shares the descriptor's open file
+description from its fork until its `exec`, close-on-exec or not, and a bare
+close would leave the lock held until the child execs - long enough for a
+successor that was just told the path is free to be refused it.
