@@ -11,20 +11,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// A bind put off until this process knows it is the one that will serve.
-///
-/// In a `Mutex` only so that holding one does not cost [`DaemonOptions`] its
-/// `Sync`: the closure is `Send` and called once, by value, and nothing ever
-/// locks it.
-type DeferredBind = Mutex<Box<dyn FnOnce() -> Result<Arc<dyn Listener>> + Send>>;
-
-/// One of the daemon's extra listeners, in the order it was added.
-enum ListenerEntry {
-    /// Bound by the caller, before the mode was known.
-    Bound(Arc<dyn Listener>),
-    /// To be bound by [`DaemonOptions::configure`], in the serving process.
-    Deferred(DeferredBind),
-}
+mod listener_entry;
+use listener_entry::{ListenerEntry, describe_bound, resolve};
 
 /// Everything a [`serve_daemon`](crate::Server::serve_daemon) daemon can be
 /// told.
@@ -267,35 +255,13 @@ impl DaemonOptions {
     }
 }
 
-/// Every listener, bound, in the order it was added.
-fn resolve(entries: Vec<ListenerEntry>) -> Result<Vec<Arc<dyn Listener>>> {
-    entries
-        .into_iter()
-        .map(|entry| match entry {
-            ListenerEntry::Bound(listener) => Ok(listener),
-            ListenerEntry::Deferred(bind) => {
-                // Never locked, so never poisoned; taken apart either way.
-                let bind = bind.into_inner().unwrap_or_else(|e| e.into_inner());
-                bind()
-            }
-        })
-        .collect()
-}
-
 /// Names what was configured, without pretending it can show a closure.
 ///
 /// A deferred listener has not been bound yet, so there is nothing to
 /// describe but how many there are.
 impl fmt::Debug for DaemonOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let bound: Vec<String> = self
-            .listeners
-            .iter()
-            .filter_map(|entry| match entry {
-                ListenerEntry::Bound(listener) => Some(listener.describe()),
-                ListenerEntry::Deferred(_) => None,
-            })
-            .collect();
+        let bound = describe_bound(&self.listeners);
         let deferred = self.listeners.len() - bound.len();
 
         f.debug_struct("DaemonOptions")
