@@ -105,6 +105,11 @@ name = "multi_listener"
 [[example]]
 name = "shim_transform"
 
+# An upgrade without dropping sessions: drain, stop, a state hand-over through
+# on_drain, and a shim that carries on. Unix-only, no extra features needed.
+[[example]]
+name = "graceful_upgrade"
+
 # install/uninstall/serve/health, plus a custom subcommand
 [[example]]
 name = "cli"
