@@ -20,6 +20,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 /// How long [`TcpSocketListener::wake`] will wait to reach itself.
@@ -70,6 +71,10 @@ const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
 ///     fn describe(&self) -> String {
 ///         format!("mtls://{}", self.addr)
 ///     }
+///
+///     // No `close`: this one keeps its port until the daemon exits. See the
+///     // contract below for what that costs a successor, and
+///     // `TcpSocketListener` for a listener that gives its port back.
 /// }
 /// ```
 ///
@@ -82,8 +87,16 @@ const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
 ///   because the daemon joins its accept threads on the way out. A listener
 ///   that cannot be woken is a daemon that cannot exit. Connecting to yourself
 ///   is the usual way, and is what both built-in listeners do.
-/// - Both are called from threads other than the one that built the listener,
-///   hence `Send + Sync`.
+/// - [`close`](Self::close) **should** give the listener's address back. A
+///   daemon told to stop hands its socket path to a successor straight away,
+///   while it finishes serving the sessions it has; a successor that listens
+///   on the same address too can only start once this one has let go of it.
+///   The default does nothing, which keeps the address until the daemon
+///   exits - so a successor binding it fails for as long as the old daemon
+///   is still finishing a call. Drop the listening socket here instead:
+///   holding it in a `Mutex<Option<_>>` is enough.
+/// - All of them are called from threads other than the one that built the
+///   listener, hence `Send + Sync`.
 pub trait Listener: Send + Sync + 'static {
     /// Block until a client connects, and hand back a transport speaking to
     /// it.
@@ -103,6 +116,65 @@ pub trait Listener: Send + Sync + 'static {
 
     /// How this listener names itself in the daemon's startup line.
     fn describe(&self) -> String;
+
+    /// Stop listening, and give the address back.
+    ///
+    /// Called once, when the daemon releases its socket path at the start of
+    /// a drain: every accept loop has stopped by then, so nothing is in
+    /// [`accept`](Self::accept) and nothing will call it again. Connections
+    /// already accepted are not this listener's any more and carry on.
+    /// Connections still waiting in the listen backlog are turned away, which
+    /// their clients see at once rather than when the daemon exits.
+    ///
+    /// The default does nothing: the address is held until the process
+    /// exits. Fine for an address nothing else will want; a successor that
+    /// binds the same one cannot start until then. See the
+    /// [contract](Listener#the-contract).
+    fn close(&self) {}
+}
+
+/// A listening socket that [`Listener::close`] can drop through `&self`.
+///
+/// [`accept`](Listener::accept) works on a duplicate of the descriptor, taken
+/// under the lock and used outside it, so a parked `accept` never holds the
+/// lock and a `close` never waits on a client. The socket itself closes when
+/// the last descriptor does.
+#[derive(Debug)]
+struct Closable<L>(Mutex<Option<L>>);
+
+impl<L> Closable<L> {
+    fn new(listener: L) -> Self {
+        Self(Mutex::new(Some(listener)))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<L>> {
+        // Nothing can be left half-done under this lock: it guards a take.
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The listener, through `f`, or `NotConnected` once it has been closed.
+    fn with<T>(&self, f: impl FnOnce(&L) -> io::Result<T>) -> io::Result<T> {
+        match self.lock().as_ref() {
+            Some(listener) => f(listener),
+            None => Err(closed()),
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.lock().is_some()
+    }
+
+    /// Take the listener out, so the caller can drop it.
+    fn take(&self) -> Option<L> {
+        self.lock().take()
+    }
+}
+
+/// What a closed listener answers with.
+fn closed() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "the listener has been closed")
 }
 
 /// The daemon's own Unix socket, as a [`Listener`].
@@ -112,7 +184,7 @@ pub trait Listener: Send + Sync + 'static {
 /// all belong to [`UnixServer`](crate::UnixServer), and none of it would be
 /// improved by being duplicated out here.
 pub(crate) struct UnixSocketListener {
-    listener: UnixListener,
+    listener: Closable<UnixListener>,
     path: PathBuf,
 }
 
@@ -120,32 +192,16 @@ impl UnixSocketListener {
     /// Wrap a listener already bound at `path`.
     pub(crate) fn new(listener: UnixListener, path: impl Into<PathBuf>) -> Self {
         Self {
-            listener,
+            listener: Closable::new(listener),
             path: path.into(),
-        }
-    }
-}
-
-impl UnixSocketListener {
-    /// Close every connection still waiting to be accepted.
-    ///
-    /// Called once the daemon has stopped accepting and unlinked the socket,
-    /// so no more can arrive: a client that connected in the moment before is
-    /// told at once, by end-of-file, rather than left waiting on a backlog
-    /// nobody will serve until the daemon exits. A shim reconnects from there.
-    pub(crate) fn refuse_backlog(&self) {
-        if self.listener.set_nonblocking(true).is_err() {
-            return;
-        }
-        while let Ok((stream, _)) = self.listener.accept() {
-            drop(stream);
         }
     }
 }
 
 impl Listener for UnixSocketListener {
     fn accept(&self) -> io::Result<Box<dyn Transport>> {
-        let (stream, _addr) = self.listener.accept()?;
+        let listener = self.listener.with(UnixListener::try_clone)?;
+        let (stream, _addr) = listener.accept()?;
         // Fallibly, because the descriptor the clone needs is the one the
         // process has run out of when this fails - and losing one connection
         // is the right cost for that, not losing the daemon.
@@ -155,11 +211,35 @@ impl Listener for UnixSocketListener {
     }
 
     fn wake(&self) -> io::Result<()> {
+        // A closed listener has nothing parked to wake, and the path may be
+        // somebody else's by now.
+        if !self.listener.is_open() {
+            return Err(closed());
+        }
         UnixStream::connect(&self.path).map(|_| ())
     }
 
     fn describe(&self) -> String {
         format!("unix:{}", self.path.display())
+    }
+
+    /// Turn away every connection still waiting to be accepted, then close.
+    ///
+    /// Called once the daemon has stopped accepting and unlinked the socket.
+    /// A client that connected in the moment before is told at once, by
+    /// end-of-file, rather than left waiting on a backlog nobody will serve
+    /// until the daemon exits. A shim reconnects from there. Closing the
+    /// socket turns away anything that still finds it after that - through a
+    /// second link to the socket file, say.
+    fn close(&self) {
+        let Some(listener) = self.listener.take() else {
+            return;
+        };
+        if listener.set_nonblocking(true).is_ok() {
+            while let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        }
     }
 }
 
@@ -185,7 +265,7 @@ impl Listener for UnixSocketListener {
 /// ```
 #[derive(Debug)]
 pub struct TcpSocketListener {
-    listener: TcpListener,
+    listener: Closable<TcpListener>,
     /// The address actually bound, which is not always the one asked for -
     /// port 0 means "any", and [`local_addr`](Self::local_addr) is how the
     /// caller finds out which.
@@ -214,7 +294,10 @@ impl TcpSocketListener {
             McpError::Internal(format!("a TCP listener with no local address: {}", e))
         })?;
 
-        Ok(Self { listener, addr })
+        Ok(Self {
+            listener: Closable::new(listener),
+            addr,
+        })
     }
 
     /// The address this listener is actually bound to.
@@ -228,18 +311,29 @@ impl TcpSocketListener {
 
 impl Listener for TcpSocketListener {
     fn accept(&self) -> io::Result<Box<dyn Transport>> {
-        let (stream, _peer) = self.listener.accept()?;
+        let listener = self.listener.with(TcpListener::try_clone)?;
+        let (stream, _peer) = listener.accept()?;
         let transport = TcpTransport::try_from_stream(stream).map_err(io::Error::other)?;
 
         Ok(Box::new(transport))
     }
 
     fn wake(&self) -> io::Result<()> {
+        // Once closed, the port may be a successor's: knock on nobody's door.
+        if !self.listener.is_open() {
+            return Err(closed());
+        }
         TcpStream::connect_timeout(&connectable(self.addr), WAKE_TIMEOUT).map(|_| ())
     }
 
     fn describe(&self) -> String {
         format!("tcp://{}", self.addr)
+    }
+
+    /// Give the port back, so a successor can bind it while this daemon is
+    /// still finishing its sessions.
+    fn close(&self) {
+        drop(self.listener.take());
     }
 }
 
@@ -282,6 +376,10 @@ fn temp_socket_path(tag: &str) -> PathBuf {
 fn exists(path: &std::path::Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
+
+#[cfg(test)]
+#[path = "listener_close_tests.rs"]
+mod close_tests;
 
 #[cfg(test)]
 mod tests {

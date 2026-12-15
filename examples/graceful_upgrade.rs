@@ -34,13 +34,17 @@
 //! ```
 //!
 //! The second call is answered by a new daemon, with the counter at 2.
+//!
+//! With `GRACEFUL_UPGRADE_TCP=127.0.0.1:7744` in the daemon's environment it
+//! also listens on that TCP port, and gives the port back when it drains, so
+//! its successor can listen there while it finishes its last calls.
 
 #[cfg(unix)]
 fn main() -> sml_mcps::Result<()> {
     use serde_json::Value;
     use sml_mcps::{
         CallToolResult, DaemonOptions, ElicitSchema, LogLevel, McpError, Result, Server,
-        ServerConfig, Tool, ToolEnv, user_socket_path,
+        ServerConfig, TcpSocketListener, Tool, ToolEnv, user_socket_path,
     };
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicI64, Ordering};
@@ -226,12 +230,15 @@ fn main() -> sml_mcps::Result<()> {
         move || get().save()
     };
 
-    server.serve_daemon_with(
-        DaemonOptions::new(&socket_path)
-            .idle_timeout(Duration::from_secs(300))
-            .on_drain(on_drain),
-        move |_conn_id| Ctx { state: get() },
-    )
+    let mut options = DaemonOptions::new(&socket_path)
+        .idle_timeout(Duration::from_secs(300))
+        .on_drain(on_drain);
+    // Bound in the daemon only: a shim must never take the port.
+    if let Ok(addr) = std::env::var("GRACEFUL_UPGRADE_TCP") {
+        options = options.listener_with(move || TcpSocketListener::bind(addr.as_str()));
+    }
+
+    server.serve_daemon_with(options, move |_conn_id| Ctx { state: get() })
 }
 
 #[cfg(not(unix))]

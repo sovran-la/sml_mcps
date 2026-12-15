@@ -370,11 +370,9 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
             McpError::Internal(format!("failed to bind {}: {}", socket_path.display(), e))
         })?;
 
-        // Primary first: see `Listeners`. Kept by its own type as well, so the
-        // drain can turn away connections left in its backlog.
-        let primary = Arc::new(UnixSocketListener::new(bound, &socket_path));
+        // Primary first: see `Listeners`.
         let mut listeners: Listeners = Vec::with_capacity(extra.len() + 1);
-        listeners.push(primary.clone());
+        listeners.push(Arc::new(UnixSocketListener::new(bound, &socket_path)));
         listeners.extend(extra);
 
         let setup = setup.map(Arc::new);
@@ -436,12 +434,17 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
 
         // Accepting has stopped everywhere, whatever stopped it. Give the
         // path up: first the socket file, so nobody new connects into a
-        // backlog that will never be served; then the application's hook;
-        // then the PID file, the identity record and the claim, after which
-        // a successor may bind. All of it under the claim, and none of it
-        // ever again - so this daemon's exit cannot touch a successor's files.
+        // backlog that will never be served; then every listener, which turns
+        // away what is still in its backlog and gives its address back (a
+        // successor may listen on the same TCP port); then the application's
+        // hook; then the PID file, the identity record and the claim, after
+        // which a successor may bind. All of it under the claim, and none of
+        // it ever again - so this daemon's exit cannot touch a successor's
+        // files.
         let _ = std::fs::remove_file(&socket_path);
-        primary.refuse_backlog();
+        for listener in &listeners {
+            listener.close();
+        }
         if let Some(hook) = on_drain {
             run_drain_hook(&hook);
         }
