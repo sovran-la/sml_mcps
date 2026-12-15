@@ -53,29 +53,48 @@ impl Reconnector {
 
     /// Dial until a connection completes the handshake replay or the policy
     /// says stop. Returns the new connection's reader and writer.
+    ///
+    /// An attempt that fails - the dial, or the replayed handshake - is
+    /// tried again while the window has room, and counts against it like
+    /// one that worked.
     pub(super) fn reconnect(
         &mut self,
         ledger: &Ledger,
         to_client: &mut SharedWriter,
     ) -> Result<(Box<dyn Transport>, Box<dyn Transport>)> {
+        let mut failed = None;
         loop {
             let now = Instant::now();
             self.attempts
                 .retain(|at| now.duration_since(*at) < self.policy.window);
             if self.attempts.len() >= self.policy.reconnects {
-                return Err(McpError::Internal(format!(
-                    "the daemon went away {} times within {:?}",
-                    self.attempts.len(),
-                    self.policy.window
-                )));
+                return Err(self.out_of_attempts(failed));
             }
             self.attempts.push_back(now);
 
             match self.attempt(ledger, to_client) {
                 Ok(connection) => return Ok(connection),
-                Err(e) => eprintln!("sml_mcps: reconnecting to the daemon failed: {e}"),
+                Err(e) => {
+                    eprintln!("sml_mcps: reconnecting to the daemon failed: {e}");
+                    failed = Some(e);
+                }
             }
         }
+    }
+
+    /// Why the window has no room left: the last attempt failed, or every
+    /// one worked and the daemon went away again each time.
+    fn out_of_attempts(&self, failed: Option<McpError>) -> McpError {
+        let (attempts, window) = (self.attempts.len(), self.policy.window);
+        McpError::Internal(match failed {
+            Some(e) => format!(
+                "could not reconnect to the daemon ({attempts} attempts within {window:?}); \
+                 the last failed: {e}"
+            ),
+            None => format!(
+                "the daemon kept going away ({attempts} reconnects within {window:?} already)"
+            ),
+        })
     }
 
     /// One dial, and the handshake replayed on it.

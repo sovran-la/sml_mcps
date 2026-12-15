@@ -282,9 +282,11 @@ when the server has those - sent whether or not the server declared
 `listChanged`, since the tools may have changed with the binary). A request the
 old daemon had not answered gets an error with its id (`-32603`,
 `data.reason = "connection_lost"`); one it was still working on when it began
-to drain is answered, because draining waits for it. More than three
-reconnects in a minute, or one that fails, ends the session with an error
-rather than looping. The remote `--connect` shim is unchanged: it never
+to drain is answered, because draining waits for it. The shim makes at most
+three reconnect attempts a minute, counting failed ones: a dial that fails, or
+a successor that refuses the replayed `initialize`, is tried again while the
+minute has room, and a session that needs more ends with an error rather than
+looping. The remote `--connect` shim is unchanged: it never
 starts a daemon, so it has nothing to reconnect to on its own.
 
 See `examples/graceful_upgrade.rs`, whose counter survives a restart through

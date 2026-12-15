@@ -82,9 +82,11 @@ impl Bridge {
     /// - messages the client sends while the shim reconnects wait, and go to
     ///   the new daemon after the replayed handshake, in order.
     ///
-    /// A daemon that keeps going away is not chased: more than three
-    /// reconnects within a minute, or one that fails, ends the session with an
-    /// error, as does a successor that refuses the replayed `initialize`. When
+    /// A daemon that keeps going away is not chased. The shim makes at most
+    /// three reconnect attempts a minute, and failed ones count: a dial that
+    /// fails, or a successor that refuses the replayed `initialize`, is tried
+    /// again while the minute has room, and a session that needs more ends
+    /// with an error. When
     /// the *client* hangs up, the session ends as [`run`](Self::run)'s does,
     /// and nothing reconnects.
     ///

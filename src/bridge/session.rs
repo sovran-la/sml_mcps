@@ -14,9 +14,10 @@
 //! never in between, and never before the handshake.
 //!
 //! A daemon that keeps going away is not chased forever: [`Policy`] caps how
-//! many reconnects a window may hold, and a session over the cap, or one whose
-//! reconnect fails, ends - with an error for every request still waiting, and
-//! for every request the client sends afterwards.
+//! many reconnect attempts a window may hold, failed ones included. A failed
+//! attempt is tried again while there is room; a session that needs more than
+//! the cap ends - with an error for every request still waiting, and for every
+//! request the client sends afterwards.
 
 pub(crate) use super::redial::{Dial, Policy};
 
