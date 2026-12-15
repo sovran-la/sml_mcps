@@ -27,6 +27,7 @@ use super::redial::Reconnector;
 use super::transform::{self, ShimTransform, Verdict};
 use crate::server::{error_id, is_malformed};
 use crate::transport::Transport;
+use crate::transport::control::DRAIN_METHOD;
 use crate::types::{JsonRpcError, JsonRpcMessage, McpError, Result};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -127,6 +128,20 @@ fn forward_client(
                 }
                 Verdict::Drop => continue,
             }
+        }
+
+        // The daemon's drain request is for `stop` and for a shim replacing
+        // an out-of-date daemon, never for a session's client: the daemon
+        // honours it as a connection's first message, and the client's first
+        // message is exactly what this would forward as ours.
+        if let JsonRpcMessage::Request(request) = &message
+            && request.method == DRAIN_METHOD
+        {
+            let _ = to_client.write(&JsonRpcMessage::error(
+                request.id.clone(),
+                JsonRpcError::method_not_found(request.method.clone()),
+            ));
+            continue;
         }
 
         let mut upstream = lock(slot);

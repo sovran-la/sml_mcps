@@ -20,9 +20,13 @@
 //! Unix socket, never over its extra listeners: a TCP client may be allowed to
 //! call tools without being allowed to stop the daemon. And only as the first
 //! message on its connection, which is how [`stop_daemon`] sends it: one
-//! arriving later came from a session - an MCP client behind a shim, which is
-//! in the same position as that TCP client - and is answered as the unknown
-//! method it is.
+//! arriving later is answered as the unknown method it is. An MCP client
+//! behind a shim is in the same position as that TCP client, but its first
+//! message is the first on the shim's connection, so this check alone does
+//! not keep it out: the session proxy behind `serve_daemon`
+//! ([`crate::Bridge::run_reconnecting`]) answers the method itself and never
+//! forwards it. [`crate::Bridge::run`] stays a transparent proxy and forwards
+//! it like anything else.
 //!
 //! A request may also name the daemon it means, by process id. One that
 //! names another is refused, and nothing is drained. That is how a shim
@@ -132,8 +136,9 @@ pub enum StopOutcome {
 /// Ask the daemon on `socket_path` to drain, and return once it has released
 /// the socket path - not once it has exited, which waits on its clients.
 ///
-/// Waits at most [`STOP_TIMEOUT`]. Nothing is ever signalled: see the
-/// [module documentation](self).
+/// Waits at most [`STOP_TIMEOUT`]. Nothing is ever signalled: the request goes
+/// over the socket itself, which only the daemon listening on that path can
+/// receive, so a stale PID file cannot point it at an unrelated process.
 ///
 /// ```no_run
 /// use sml_mcps::transport::{StopOutcome, stop_daemon};

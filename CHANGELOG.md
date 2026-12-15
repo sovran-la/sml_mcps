@@ -38,11 +38,16 @@ session has to reconnect for it. All additions; nothing existing changes shape.
   are released at the start of the drain, under the claim, so a successor's
   files are never touched.
 - `stop_daemon(socket_path) -> StopOutcome` asks a daemon to drain over its
-  own socket (an `sml_mcps/drain` request, honoured only as the first message
-  on a Unix-socket connection, so a client behind a shim cannot send it) and
-  returns once the path is released. It never signals a process, so a
-  stale PID file cannot get an unrelated process killed. A daemon from an
-  earlier version answers `Unsupported` and is left running.
+  own socket (an `sml_mcps/drain` request) and returns once the path is
+  released. It never signals a process, so a stale PID file cannot get an
+  unrelated process killed. A daemon from an earlier version answers
+  `Unsupported` and is left running. The daemon honours the request only as
+  the first message on a Unix-socket connection, and the `serve_daemon` shim
+  answers its own client's `sml_mcps/drain` as an unknown method rather than
+  forwarding it, so an MCP client cannot stop the daemon under everyone else.
+  `Bridge::run` and `Bridge::run_with_transform` stay transparent and forward
+  it like any other request; a hand-built proxy that must not let its client
+  drain the daemon refuses the method itself.
 
 ### Replacing an out-of-date daemon
 

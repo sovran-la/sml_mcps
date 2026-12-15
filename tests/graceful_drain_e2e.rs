@@ -10,6 +10,7 @@
 //! - a successor binds while the old daemon still serves, and the old one's
 //!   exit leaves the successor's socket, pid file, identity record and claim.
 //! - a client hanging up ends the shim without starting anything.
+//! - a client's own `sml_mcps/drain` is refused by the shim, and drains nothing.
 //!
 //! Ordering comes from the protocol, never from sleeps: a call is known to be
 //! running when its log line arrives, and the daemon is known to have released
@@ -187,4 +188,35 @@ fn a_client_hanging_up_ends_the_shim_without_reconnecting() {
     wait_for_exit(daemon);
     assert!(!scene.socket().exists());
     assert!(!scene.sibling("pid").exists());
+}
+
+#[test]
+fn a_clients_drain_request_is_refused_by_the_shim_and_the_daemon_keeps_serving() {
+    // The daemon honours a drain only as a connection's first message, and a
+    // client's first message is the first on the shim's connection. So the
+    // shim refuses the method itself rather than forwarding it.
+    let mut scene = Scene::new();
+    let mut shim = Shim::start(&EXAMPLE, &scene);
+    let daemon = scene.daemon_pid();
+
+    shim.send(json!({ "jsonrpc": "2.0", "id": 1, "method": "sml_mcps/drain" }));
+    let refused = shim.response(1);
+    assert_eq!(refused["error"]["code"], -32601, "{refused}");
+    assert!(refused.get("result").is_none(), "{refused}");
+
+    // Nothing drained: the same daemon still holds the path and serves.
+    assert!(scene.socket().exists(), "the socket is still there");
+    assert!(scene.claim_is_held(), "the claim is still held");
+    shim.send(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e", "version": "1" }
+        }
+    }));
+    shim.response(2);
+    shim.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    assert_eq!(pid_in(&shim.text(3, "whoami")), daemon);
+    assert!(alive(daemon));
 }

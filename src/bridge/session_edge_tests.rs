@@ -1,6 +1,6 @@
 //! The reconnecting proxy at its edges: a transform that must apply exactly
-//! once per message, a session with no handshake to replay, and a successor
-//! cancelling its own question.
+//! once per message, a session with no handshake to replay, a successor
+//! cancelling its own question, and a client asking the daemon to drain.
 
 use super::*;
 
@@ -98,4 +98,40 @@ fn a_successors_cancelled_question_reaches_the_client_under_the_id_it_saw() {
     .unwrap();
     let cancelled = expect_notification(&mut h.client, "notifications/cancelled").unwrap();
     assert_eq!(cancelled["requestId"], json!(asked.id));
+}
+
+#[test]
+fn a_clients_drain_request_is_refused_by_the_shim_and_never_reaches_the_daemon() {
+    // The daemon honours a drain as a connection's first message, and a
+    // client's first message is what the shim would send first. So the shim
+    // answers it itself, first message or not, before and after a reconnect.
+    let drain = || JsonRpcMessage::request(1, "sml_mcps/drain", None);
+    let refused = |client: &mut UnixTransport| {
+        let JsonRpcMessage::Response(response) = client.read().unwrap() else {
+            panic!("expected the shim's refusal");
+        };
+        assert_eq!(response.id, RequestId::Number(1));
+        let error = response.error.expect("a refusal, not a result");
+        assert_eq!(error.code, -32601, "method not found");
+    };
+    let (mut h, mut old) = start(policy(3), None);
+
+    h.client.write(&drain()).unwrap();
+    refused(&mut h.client);
+    // What the daemon receives first is the request after it.
+    h.client.write(&request(2, "ping")).unwrap();
+    assert_eq!(expect_request(&mut old).method, "ping");
+    old.write(&JsonRpcMessage::response(2, json!({}))).unwrap();
+    expect_response(&mut h.client);
+
+    // A session that never initialized sends nothing ahead of the client's
+    // next message on its new connection either.
+    drop(old);
+    h.dialing.recv().unwrap();
+    let (next, mut new) = daemon();
+    h.dials.send(Ok(next)).unwrap();
+    h.client.write(&drain()).unwrap();
+    refused(&mut h.client);
+    h.client.write(&request(3, "ping")).unwrap();
+    assert_eq!(expect_request(&mut new).method, "ping");
 }
