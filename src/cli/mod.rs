@@ -87,6 +87,7 @@ pub mod install;
 
 mod commands;
 mod health;
+mod stop;
 
 use crate::remote::{RemoteAddr, connect_from_args};
 use commands::Outcome;
@@ -190,6 +191,7 @@ enum Builtin {
     Uninstall,
     Serve,
     Health,
+    Stop,
 }
 
 impl Builtin {
@@ -217,6 +219,10 @@ impl Builtin {
             Self::Health => SubCommand::new("health", "Run health checks").flag(
                 "--connect <host:port>",
                 "Probe a daemon on another machine instead of checking locally",
+            ),
+            Self::Stop => SubCommand::new(
+                "stop",
+                "Stop the running daemon gracefully; open sessions move to the next one",
             ),
         }
     }
@@ -261,6 +267,10 @@ pub struct Cli {
     /// Commands the author added, in the order they were added.
     custom: Vec<(SubCommand, Handler)>,
     remote_connector: Option<RemoteConnector>,
+
+    /// Where this server's daemon listens, if it runs one. Turns on `stop`,
+    /// and makes `install` stop the daemon before it writes any config.
+    daemon_socket: Option<std::path::PathBuf>,
 }
 
 impl fmt::Debug for Cli {
@@ -269,6 +279,7 @@ impl fmt::Debug for Cli {
             .field("entry", &self.entry)
             .field("description", &self.description)
             .field("bin_name", &self.bin_name)
+            .field("daemon_socket", &self.daemon_socket)
             .field(
                 "commands",
                 &self
@@ -299,6 +310,7 @@ impl Cli {
             after_uninstall: None,
             custom: Vec::new(),
             remote_connector: None,
+            daemon_socket: None,
         }
     }
 
@@ -357,6 +369,32 @@ impl Cli {
         F: Fn(&str) -> crate::Result<Box<dyn crate::Transport>> + 'static,
     {
         self.remote_connector = Some(Box::new(connector));
+        self
+    }
+
+    /// The socket this server's daemon listens on - the path given to
+    /// [`Server::serve_daemon`](crate::Server::serve_daemon).
+    ///
+    /// Adds a `stop` command, which asks the daemon to drain: it stops
+    /// accepting, releases the socket so a new daemon can start, finishes
+    /// what its open sessions are doing, and exits. Sessions carry on through
+    /// a new daemon without the client reconnecting. `stop` returns once the
+    /// socket is released, not when the old daemon has exited.
+    ///
+    /// And `install` runs the same stop first, before the
+    /// [`on_install`](Self::on_install) hook and before any client config is
+    /// written, so an upgrade that re-runs `install` never leaves the old
+    /// binary serving. A daemon that cannot be stopped is reported as a
+    /// warning and the install carries on.
+    ///
+    /// ```no_run
+    /// # use sml_mcps::cli::{Cli, ServerEntry};
+    /// let cli = Cli::new(ServerEntry::new("my-mcp", &["serve"]))
+    ///     .daemon_socket(sml_mcps::user_socket_path("my-mcp", "server.sock"));
+    /// ```
+    #[cfg(unix)]
+    pub fn daemon_socket(mut self, socket_path: impl Into<std::path::PathBuf>) -> Self {
+        self.daemon_socket = Some(socket_path.into());
         self
     }
 
@@ -504,6 +542,15 @@ impl Cli {
                 Some(handler) => self.health(handler, &args),
                 None => self.unknown("health"),
             },
+            Plan::Builtin(Builtin::Stop, args) => {
+                match (self.daemon_socket.clone(), args.first()) {
+                    (Some(socket), None) => self.report(stop::stop(&socket)),
+                    (Some(_), Some(argument)) => {
+                        self.usage_error(&format!("unknown argument `{argument}`"), "stop")
+                    }
+                    (None, _) => self.unknown("stop"),
+                }
+            }
             Plan::Custom(index, args) => {
                 let (_, handler) = self.custom.swap_remove(index);
                 finish(handler(&args))
@@ -539,6 +586,18 @@ impl Cli {
         // a job and reported none of it.
         if let Some(message) = commands::selector_error(&clients, &selectors) {
             return self.report(commands::Report::of(Outcome::Usage, message));
+        }
+
+        // The daemon goes before anything is installed, so the hook and the
+        // configs never meet the old binary still serving.
+        if let Some(socket) = &self.daemon_socket {
+            let (said, warned) = stop::before_install(socket);
+            if let Some(said) = said {
+                print!("{said}");
+            }
+            if let Some(warned) = warned {
+                eprint!("{warned}");
+            }
         }
 
         if let Some(failed) = hook_failure(self.before_install.take(), args) {
@@ -689,6 +748,9 @@ impl Cli {
         if self.health.is_some() {
             builtins.push(Builtin::Health);
         }
+        if self.daemon_socket.is_some() {
+            builtins.push(Builtin::Stop);
+        }
 
         builtins
             .into_iter()
@@ -777,6 +839,7 @@ impl Cli {
             "uninstall" => Some(Target::Builtin(Builtin::Uninstall)),
             "serve" if self.serve.is_some() => Some(Target::Builtin(Builtin::Serve)),
             "health" if self.health.is_some() => Some(Target::Builtin(Builtin::Health)),
+            "stop" if self.daemon_socket.is_some() => Some(Target::Builtin(Builtin::Stop)),
             _ => None,
         }
     }

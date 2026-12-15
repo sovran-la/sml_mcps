@@ -8,6 +8,7 @@
 //! cargo run --example cli --features cli -- --help
 //! cargo run --example cli --features cli -- install --client cursor
 //! cargo run --example cli --features cli -- doctor --verbose
+//! cargo run --example cli --features cli -- stop
 //! cargo run --example cli --features cli -- uninstall
 //! ```
 //!
@@ -51,7 +52,7 @@ impl Tool<AppContext> for PingTool {
 }
 
 fn main() -> ExitCode {
-    Cli::new(entry())
+    with_daemon(Cli::new(entry()))
         .description("An example MCP server that installs itself")
         .on_install(|_args| {
             // Runs before a single client config is written. Whatever your
@@ -131,6 +132,21 @@ fn main() -> ExitCode {
             },
         )
         .run()
+}
+
+/// Where this server's daemon would listen.
+///
+/// This example serves stdio, but a server run through `serve_daemon` names
+/// its socket here, and gets a `stop` command and an `install` that stops the
+/// old daemon before pointing clients at the new binary. Daemons are Unix-only.
+#[cfg(unix)]
+fn with_daemon(cli: Cli) -> Cli {
+    cli.daemon_socket(sml_mcps::user_socket_path("cli-example", "server.sock"))
+}
+
+#[cfg(not(unix))]
+fn with_daemon(cli: Cli) -> Cli {
+    cli
 }
 
 /// What gets written into every client's config.
