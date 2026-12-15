@@ -6,6 +6,10 @@ use crate::transport::daemon_state::{mark_released, shutdown_requested};
 use crate::types::RequestId;
 use std::thread;
 
+/// Long enough for any answer that is coming; a test that waits this long
+/// fails rather than hanging the suite.
+const DEADLINE: Duration = Duration::from_secs(10);
+
 #[test]
 fn a_drain_request_starts_the_drain_and_is_answered_once_released() {
     let shared = shared();
@@ -31,7 +35,7 @@ fn a_drain_request_starts_the_drain_and_is_answered_once_released() {
     assert!(matches!(client.read(), Err(McpError::Timeout(_))));
 
     mark_released(&shared);
-    client.set_read_timeout(None).unwrap();
+    client.set_read_timeout(Some(DEADLINE)).unwrap();
     let JsonRpcMessage::Response(answer) = client.read().unwrap() else {
         panic!("expected the drain to be answered");
     };
@@ -72,6 +76,7 @@ fn ask(params: serde_json::Value) -> (JsonRpcMessage, bool, Result<JsonRpcMessag
     // Released up front, so a request that is honoured is answered at once.
     mark_released(&shared);
     let served = daemon.read();
+    client.set_read_timeout(Some(DEADLINE)).unwrap();
     let answer = client.read().unwrap();
     (answer, shutdown_requested(&shared), served)
 }
