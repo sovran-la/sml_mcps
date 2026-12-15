@@ -4,8 +4,9 @@
 //! `cargo install` or a rebuild puts a new binary on disk while the old one
 //! keeps serving, and every new shim connects to it. To notice, a daemon
 //! records what it is running in `<socket>.identity` (beside the `.pid` and
-//! `.lock` files, written under the claim) and a shim compares that with the
-//! binary it would start.
+//! `.lock` files, written under the claim before the socket is bound; see
+//! [`PublishedIdentity`]) and a shim compares that with the binary it would
+//! start.
 //!
 //! "What it is running" is the executable *file*, not a version string: the
 //! device, inode, size and modification time of whatever `current_exe` names,
@@ -101,6 +102,39 @@ impl DaemonIdentity {
     /// The record at `path`, or `None` if there is none or it is unreadable.
     pub(crate) fn read(path: &Path) -> Option<Self> {
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    }
+}
+
+/// A daemon's identity record, published for as long as this is alive.
+///
+/// Published under the claim and before the socket is bound, so every shim
+/// that connects reads this daemon's record, never a crashed predecessor's
+/// and never none. Dropping it removes the record, which a daemon does
+/// before it releases the claim - on its way out, or when it fails to start.
+pub(crate) struct PublishedIdentity {
+    path: PathBuf,
+}
+
+impl PublishedIdentity {
+    /// Record the running process at `identity_path_for(socket_path)`.
+    ///
+    /// Best-effort: a daemon with no record is still a good daemon, and a
+    /// shim simply keeps using it. But a record that could not be written
+    /// must not leave an older one standing in for it, so on failure
+    /// whatever is there goes.
+    pub(crate) fn publish(socket_path: &Path, version: &str) -> Self {
+        let path = identity_path_for(socket_path);
+        if let Err(e) = DaemonIdentity::current(version).write(&path) {
+            eprintln!("could not record daemon identity: {}", e);
+            let _ = std::fs::remove_file(&path);
+        }
+        Self { path }
+    }
+}
+
+impl Drop for PublishedIdentity {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 

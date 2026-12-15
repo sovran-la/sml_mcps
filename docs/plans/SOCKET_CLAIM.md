@@ -226,3 +226,9 @@ cannot bind before the claim is free - never has its socket, PID file,
 identity record or claim touched by the daemon it replaced. The end-to-end
 test `the_old_daemon_leaves_its_successor_alone` pins that with a real
 successor.
+
+The identity record is the one thing a daemon publishes *before* it binds:
+under the claim, nobody else can be starting, and no shim can connect before
+the bind, so every shim that connects reads the record of the daemon it
+reached - never none, and never a crashed predecessor's. A daemon that fails
+to start removes it before its claim goes, like everything else it owns.

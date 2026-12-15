@@ -36,7 +36,7 @@ use crate::transport::daemon_state::{
 };
 use crate::transport::daemonize::{daemonize_fork, redirect_stdio_to_devnull};
 use crate::transport::drain::DrainTransport;
-use crate::transport::identity::{DaemonIdentity, identity_path_for};
+use crate::transport::identity::PublishedIdentity;
 use crate::transport::pid_file::write_pid_file;
 use crate::transport::signals::install_signal_handlers;
 use crate::transport::{Listener, Transport, UnixSocketListener};
@@ -377,9 +377,20 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
         // Clear a stale socket (or refuse if a live server owns it).
         prepare_socket_path(&socket_path, &claim)?;
 
+        // Which binary this is, for a shim deciding whether to replace it.
+        // Before `bind`: no shim can connect until then, so every one that
+        // does reads this daemon's record. Declared after `claim`, so it is
+        // removed before the claim goes on every way out - including a
+        // failed start.
+        let identity = PublishedIdentity::publish(&socket_path, &config.version);
+
         let bound = UnixListener::bind(&socket_path).map_err(|e| {
             McpError::Internal(format!("failed to bind {}: {}", socket_path.display(), e))
         })?;
+
+        // A test's hold on the steps between `bind` and serving.
+        #[cfg(test)]
+        identity_tests::after_bind();
 
         // Primary first: see `Listeners`.
         let mut listeners: Listeners = Vec::with_capacity(extra.len() + 1);
@@ -408,12 +419,6 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
         // bind means the file only exists when we actually hold the socket.
         if let Some(ref pid) = pid_path {
             write_pid_file(pid)?;
-        }
-        // Which binary this is, for a shim deciding whether to replace it.
-        // Best-effort: without it a shim simply keeps using this daemon.
-        let identity_path = identity_path_for(&socket_path);
-        if let Err(e) = DaemonIdentity::current(&config.version).write(&identity_path) {
-            eprintln!("could not record daemon identity: {}", e);
         }
         if pid_path.is_some() {
             redirect_stdio_to_devnull()?;
@@ -477,7 +482,7 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
         if let Some(pid) = pid_path.as_deref() {
             let _ = std::fs::remove_file(pid);
         }
-        let _ = std::fs::remove_file(&identity_path);
+        drop(identity);
         drop(claim);
         mark_released(&shared);
 
@@ -794,6 +799,10 @@ mod drain_tests;
 #[cfg(test)]
 #[path = "unix_server_knock_tests.rs"]
 mod knock_tests;
+
+#[cfg(test)]
+#[path = "unix_server_identity_tests.rs"]
+mod identity_tests;
 
 #[cfg(test)]
 mod tests {

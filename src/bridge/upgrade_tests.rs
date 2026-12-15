@@ -1,7 +1,7 @@
 //! Replacing a stale daemon, against real sockets: which daemon is drained,
 //! and which connection the shim ends up with.
 
-use super::super::{auto_start_inner, reconnect};
+use super::super::{auto_start_inner, clear_socket, reconnect};
 use crate::server::ServerConfig;
 use crate::transport::identity::{DaemonIdentity, FileIdentity, identity_path_for};
 use crate::transport::{Transport, UnixServer, UnixTransport};
@@ -208,4 +208,30 @@ fn a_stale_daemon_too_old_to_stop_is_used() {
         first_connection(&fixture.socket, NEVER_STARTED).expect("the old daemon is used");
     answers(connection);
     old.join().unwrap();
+}
+
+#[test]
+fn clearing_a_dead_socket_clears_its_daemons_record() {
+    // What a daemon killed with -9 leaves: its socket file, nothing listening
+    // on it, and its record. The shim clears both under the claim.
+    let fixture = Fixture::new();
+    drop(UnixListener::bind(&fixture.socket).unwrap());
+    fixture.replaced_record(4242);
+
+    assert!(clear_socket(&fixture.socket, None).is_none());
+    assert!(!fixture.socket.exists());
+    assert!(!identity_path_for(&fixture.socket).exists());
+}
+
+#[test]
+fn a_live_daemons_record_is_left_where_it_is() {
+    // The negative control: a socket that answers is not cleared, and
+    // neither is the record of the daemon answering on it.
+    let fixture = Fixture::new();
+    let listener = UnixListener::bind(&fixture.socket).unwrap();
+    fixture.replaced_record(4242);
+
+    assert!(clear_socket(&fixture.socket, None).is_some());
+    assert!(identity_path_for(&fixture.socket).exists());
+    drop(listener);
 }

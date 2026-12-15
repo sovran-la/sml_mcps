@@ -47,6 +47,7 @@ pub(crate) use reconnect::run_launched;
 use self::transform::{ShimTransform, Verdict};
 use crate::server::{error_id, is_malformed};
 use crate::socket::{SocketLock, owned_by_current_user};
+use crate::transport::identity::identity_path_for;
 use crate::transport::{Transport, UnixTransport, pid_path_for};
 use crate::types::{JsonRpcMessage, McpError, Result};
 use std::os::unix::net::UnixStream;
@@ -604,6 +605,9 @@ fn clear_socket(socket_path: &Path, pid_path: Option<&Path>) -> Option<UnixTrans
             if let Some(pid) = pid_path {
                 remove_quietly(pid);
             }
+            // A dead daemon's record: under the claim nobody is starting, and
+            // a daemon that starts later publishes its own before it binds.
+            remove_quietly(&identity_path_for(socket_path));
         }
         // Leave a socket we cannot account for alone. Spawning over it is the
         // daemon's call to make, not ours.

@@ -46,7 +46,11 @@ session has to reconnect for it. All additions; nothing existing changes shape.
 ### Replacing an out-of-date daemon
 
 - A daemon writes `<socket>.identity` beside its PID file: the device, inode,
-  size and modification time of its executable, plus versions for people.
+  size and modification time of its executable, plus versions for people. It
+  is written under the claim before the socket is bound, so a shim that can
+  connect always reads the record of the daemon it reached, and removed if the
+  daemon fails to start. A shim clearing a dead daemon's socket clears its
+  record too.
 - `Bridge::auto_start` (and so every `serve_daemon` shim) compares that with
   the executable it would start, and drains and replaces a daemon whose
   executable was replaced on disk, or that a newer executable at another path

@@ -260,7 +260,8 @@ The CLI harness's `stop` and `install` use it (see `Cli::daemon_socket`).
 
 **A shim checks the daemon's binary.** A daemon records which executable it
 is running beside its socket (`server.identity`: the file's device, inode,
-size and modification time). A shim's first connection compares that with the
+size and modification time), before it binds the socket, so whatever a shim
+can connect to has already said what it is. A shim's first connection compares that with the
 file it would start itself, and drains and replaces a daemon whose executable
 has been replaced on disk, or which a newer executable at another path is now
 starting. That catches upgrades nothing told the daemon about - `cargo
