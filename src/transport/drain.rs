@@ -1,13 +1,15 @@
 //! Closing a connection at its next idle point, so a daemon can drain.
 //!
 //! A daemon that has been asked to stop lets every connection finish what it
-//! is doing first. "What it is doing" is visible on the wire: a request the
+//! is doing first, and keeps even an idle one open until it has released its
+//! socket path - so a client the drain sends away always finds the path free
+//! for a successor, never a daemon still running its drain hook. "What it is doing" is visible on the wire: a request the
 //! client sent and the server has not answered yet - which covers a tool call
 //! waiting on an elicitation, since that tool call is unanswered until the
 //! elicitation is - plus any task still running in the connection's store. A
 //! connection with none of those is idle, and the next time the server loop
-//! asks it for a message while the daemon is draining, it answers with
-//! end-of-stream instead. The loop ends as it does for a client that hung up,
+//! asks it for a message once the daemon has released its path, it answers
+//! with end-of-stream instead. The loop ends as it does for a client that hung up,
 //! the connection closes, and the shim on the other end reconnects to the
 //! daemon's successor.
 //!
@@ -26,7 +28,7 @@
 use crate::tasks::TaskStore;
 use crate::transport::Transport;
 use crate::transport::control::{DRAIN_METHOD, DaemonCtl};
-use crate::transport::daemon_state::{Shared, shutdown_requested};
+use crate::transport::daemon_state::{Shared, released};
 use crate::types::{JsonRpcMessage, McpError, RequestId, Result};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -136,14 +138,19 @@ impl DrainTransport {
         }
     }
 
-    /// Draining, and nothing in hand: time to go.
+    /// Draining, the path already released, and nothing in hand: time to go.
+    ///
+    /// Released rather than merely asked to stop: until then the daemon may
+    /// still be running its drain hook, with its PID file in place and its
+    /// claim held, and a shim sent away now would find no socket and a
+    /// daemon nobody can replace yet.
     fn should_close(&self) -> bool {
         let idle = self.ledger.lock().map(|l| l.is_idle()).unwrap_or(true);
         let busy = self
             .tasks
             .as_ref()
             .is_some_and(|tasks| tasks.running().map(|n| n > 0).unwrap_or(false));
-        idle && !busy && shutdown_requested(&self.shared)
+        idle && !busy && released(&self.shared)
     }
 
     /// One message from the client, waiting at most until `deadline`, in
@@ -290,3 +297,7 @@ impl Transport for LedgerWriter {
 #[cfg(test)]
 #[path = "drain_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "drain_request_tests.rs"]
+mod request_tests;

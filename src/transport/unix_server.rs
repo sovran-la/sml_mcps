@@ -242,12 +242,14 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
     /// [`stop_daemon`](crate::transport::stop_daemon) request (what the CLI's
     /// `stop` and `install` send, and what a shim sends a daemon whose binary
     /// has been replaced), and on idle exit. It stops accepting, unlinks its
-    /// socket file, runs this hook, removes its PID file and releases its
-    /// claim on the path, and only then lets a new daemon bind there. Then it
-    /// lets every connection it already has finish what it is doing - a tool
-    /// call in progress, one waiting on an elicitation, a running task - and
-    /// closes each at its next idle point, and exits when the last has gone.
-    /// There is no deadline on that; a second SIGTERM terminates.
+    /// socket file, closes every [`listener`](Self::listener) (see
+    /// [`Listener::close`]), runs this hook, removes its PID file and
+    /// releases its claim on the path, and only then lets a new daemon bind
+    /// there. Then it lets every connection it already has finish what it is
+    /// doing - a tool call in progress, one waiting on an elicitation, a
+    /// running task - and closes each at its next idle point, and exits when
+    /// the last has gone. There is no deadline on that; a second SIGTERM
+    /// terminates.
     ///
     /// So the hook is the place to flush state the successor will read, and
     /// to stop writing state only one process may write:
@@ -263,8 +265,14 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
     ///   on after the hook returns, while the successor may already be
     ///   serving. State written by both must tolerate that, or the hook must
     ///   make sure the old daemon stops writing it.
-    /// - Keep it quick. A client starting a session while it runs finds no
-    ///   socket and waits on the claim, and a `stop` waits for it to finish.
+    /// - Keep it quick. Sessions already open are left alone until it has
+    ///   returned, and then find the path free when they reconnect; a `stop`
+    ///   waits for it too. But a client *starting* a session while it runs
+    ///   finds no socket and this daemon's PID file still in place, so its
+    ///   shim waits out [`Bridge::auto_start`](crate::Bridge::auto_start)'s
+    ///   two-second startup grace - and if the hook is still running when
+    ///   that is up, the daemon the shim starts stands down on the claim this
+    ///   one still holds, and that session fails to start.
     /// - It runs once, on the thread that called `serve`, with no lock of ours
     ///   held. A panic in it is caught and reported, and the drain carries on.
     pub fn on_drain<F>(self, hook: F) -> Self
@@ -763,6 +771,10 @@ fn prepare_socket_path(path: &Path, _claim: &SocketLock) -> Result<()> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "unix_server_drain_tests.rs"]
+mod drain_tests;
 
 #[cfg(test)]
 mod tests {

@@ -208,6 +208,15 @@ pub(crate) fn shutdown_requested(shared: &Shared) -> bool {
     lock.lock().map(|state| state.shutdown).unwrap_or(true)
 }
 
+/// Whether the socket path has been given up, so a successor may bind it.
+///
+/// A poisoned lock answers "yes", for the same reason
+/// [`shutdown_requested`] does.
+pub(crate) fn released(shared: &Shared) -> bool {
+    let (lock, _) = &**shared;
+    lock.lock().map(|state| state.released).unwrap_or(true)
+}
+
 /// Record that the socket path has been given up, and wake anyone waiting
 /// for that - the connection that asked for the drain, which answers only
 /// once a successor could bind.

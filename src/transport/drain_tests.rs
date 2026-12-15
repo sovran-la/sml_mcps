@@ -7,16 +7,19 @@ use std::sync::Condvar;
 use std::sync::mpsc;
 use std::thread;
 
-fn shared() -> Shared {
+pub(super) fn shared() -> Shared {
     Arc::new((Mutex::new(ConnState::default()), Condvar::new()))
 }
 
+/// The state every connection of a draining daemon sees once the socket path
+/// is released: asked to stop, and the path given up.
 fn drain(shared: &Shared) {
     request_shutdown(shared, &[]);
+    mark_released(shared);
 }
 
 /// A drain transport on one end of a socket pair, and a client on the other.
-fn pair(
+pub(super) fn pair(
     shared: &Shared,
     tasks: Option<Arc<TaskStore>>,
     control: Option<Arc<DaemonCtl>>,
@@ -114,7 +117,7 @@ fn notifications_and_client_answers_are_not_requests() {
 //
 
 #[test]
-fn an_idle_connection_parked_in_read_is_closed_when_the_drain_starts() {
+fn an_idle_connection_parked_in_read_is_closed_once_the_drain_releases_the_path() {
     let shared = shared();
     let (mut daemon, _client) = pair(&shared, None, None);
 
@@ -135,6 +138,37 @@ fn an_idle_connection_parked_in_read_is_closed_when_the_drain_starts() {
     finished
         .recv_timeout(POLL * 8)
         .expect("the drain reaches a read that was already parked");
+    assert!(matches!(
+        reader.join().unwrap(),
+        Err(McpError::TransportClosed)
+    ));
+}
+
+#[test]
+fn an_idle_connection_stays_open_until_the_path_is_released() {
+    // Between the drain starting and the path being released, the daemon runs
+    // its drain hook with its PID file in place and its claim held. A client
+    // sent away then would find no socket and nobody able to replace it.
+    let shared = shared();
+    let (mut daemon, _client) = pair(&shared, None, None);
+
+    let (done, finished) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let outcome = daemon.read();
+        done.send(()).unwrap();
+        outcome
+    });
+
+    request_shutdown(&shared, &[]);
+    assert!(
+        finished.recv_timeout(POLL * 3).is_err(),
+        "asked to stop but not yet released: the idle connection stays"
+    );
+
+    mark_released(&shared);
+    finished
+        .recv_timeout(POLL * 8)
+        .expect("released: the idle connection closes");
     assert!(matches!(
         reader.join().unwrap(),
         Err(McpError::TransportClosed)
@@ -258,61 +292,4 @@ fn a_transport_without_deadlines_is_read_as_it_always_was() {
     // No way to interrupt it, so it is drained at its next message instead.
     client.write(&request(1)).unwrap();
     assert_eq!(daemon.read().unwrap(), request(1));
-}
-
-//
-// The drain request
-//
-
-#[test]
-fn a_drain_request_starts_the_drain_and_is_answered_once_released() {
-    let shared = shared();
-    let ctl = Arc::new(DaemonCtl::new(shared.clone(), Vec::new()));
-    let (mut daemon, mut client) = pair(&shared, None, Some(ctl));
-
-    client
-        .write(&JsonRpcMessage::request("stop", DRAIN_METHOD, None))
-        .unwrap();
-    let serving = thread::spawn(move || daemon.read());
-
-    // The drain has started...
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !shutdown_requested(&shared) {
-        assert!(
-            Instant::now() < deadline,
-            "the request never reached the daemon"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
-    // ...but there is no answer until the path is released.
-    client.set_read_timeout(Some(POLL)).unwrap();
-    assert!(matches!(client.read(), Err(McpError::Timeout(_))));
-
-    mark_released(&shared);
-    client.set_read_timeout(None).unwrap();
-    let JsonRpcMessage::Response(answer) = client.read().unwrap() else {
-        panic!("expected the drain to be answered");
-    };
-    assert_eq!(answer.id, RequestId::String("stop".into()));
-    let result = answer.result.unwrap();
-    assert_eq!(result["released"], true);
-    assert_eq!(result["pid"], std::process::id());
-
-    assert!(
-        matches!(serving.join().unwrap(), Err(McpError::TransportClosed)),
-        "and the connection that asked ends"
-    );
-}
-
-#[test]
-fn a_drain_request_on_a_connection_without_control_is_just_a_request() {
-    // Extra listeners - a TCP port - may call tools; they may not stop the
-    // daemon. The server answers it as the unknown method it is.
-    let shared = shared();
-    let (mut daemon, mut client) = pair(&shared, None, None);
-
-    let ask = JsonRpcMessage::request("stop", DRAIN_METHOD, None);
-    client.write(&ask).unwrap();
-    assert_eq!(daemon.read().unwrap(), ask);
-    assert!(!shutdown_requested(&shared));
 }
