@@ -11,14 +11,20 @@ use std::path::Path;
 use crate::transport::{StopOutcome, stop_daemon};
 
 /// Run `stop` against the daemon on `socket`.
+#[cfg(unix)]
+pub(super) fn stop(socket: &Path) -> Report {
+    describe(socket, stop_daemon(socket))
+}
+
+/// What `stop` says about `outcome`.
 ///
 /// Success when there is nothing left running on the socket - stopped here,
 /// already stopping, or never there. A daemon too old to be asked, or one
 /// that could not be reached properly, is a failure: it is still running.
 #[cfg(unix)]
-pub(super) fn stop(socket: &Path) -> Report {
+fn describe(socket: &Path, outcome: crate::Result<StopOutcome>) -> Report {
     let shown = socket.display();
-    match stop_daemon(socket) {
+    match outcome {
         Ok(StopOutcome::NotRunning) => {
             Report::of(Outcome::Done, format!("No daemon is running on {shown}."))
         }
@@ -57,10 +63,14 @@ pub(super) fn stop(socket: &Path) -> Report {
 /// stopped is a warning, not a failed install - the configs are still worth
 /// writing, and a shim replaces an out-of-date daemon by itself the next time
 /// a session starts.
+#[cfg(unix)]
 pub(super) fn before_install(socket: &Path) -> (Option<String>, Option<String>) {
-    let report = stop(socket);
+    let outcome = stop_daemon(socket);
+    if matches!(outcome, Ok(StopOutcome::NotRunning)) {
+        return (None, None);
+    }
+    let report = describe(socket, outcome);
     match report.outcome {
-        Outcome::Done if report.text.starts_with("No daemon") => (None, None),
         Outcome::Done => (Some(report.text), None),
         _ => (
             None,
@@ -70,6 +80,12 @@ pub(super) fn before_install(socket: &Path) -> (Option<String>, Option<String>) 
             )),
         ),
     }
+}
+
+/// `install`'s stop, on a platform with no daemons to stop: nothing to say.
+#[cfg(not(unix))]
+pub(super) fn before_install(_socket: &Path) -> (Option<String>, Option<String>) {
+    (None, None)
 }
 
 #[cfg(unix)]
