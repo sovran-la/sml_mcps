@@ -31,8 +31,8 @@ use crate::socket::{SocketLock, ensure_private_parent_dir, owned_by_current_user
 use crate::transport::control::DaemonCtl;
 use crate::transport::daemon_state::{
     ActiveGuard, Admission, BusyCheck, ConnState, DrainHook, Listeners, Shared, admit, describe,
-    idle_watcher, mark_released, release, request_shutdown, shutdown_requested,
-    wait_for_connections,
+    flag_shutdown, idle_watcher, mark_released, release, request_shutdown, shutdown_requested,
+    wait_for_connections, wake_listeners,
 };
 use crate::transport::daemonize::{daemonize_fork, redirect_stdio_to_devnull};
 use crate::transport::drain::DrainTransport;
@@ -250,7 +250,9 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
     /// running task, a finished task whose result the client has not fetched
     /// yet (for as long as that result's TTL keeps it) - and closes each at
     /// its next idle point, and exits when the last has gone. There is no
-    /// deadline on that; a second SIGTERM terminates.
+    /// deadline on that. Once a drain is under way, whatever began it, the
+    /// next SIGTERM or SIGINT terminates: after a signal that is the second
+    /// one, and after a `stop` or idle exit it is the first.
     ///
     /// So the hook is the place to flush state the successor will read, and
     /// to stop writing state only one process may write:
@@ -395,7 +397,7 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
         // restores previous handlers on drop. Installed BEFORE the PID file
         // is written so that signals are handled from the moment external
         // processes can discover the daemon's PID.
-        let _signal_guard = {
+        let signals = {
             let shared = shared.clone();
             let listeners = listeners.clone();
             install_signal_handlers(move || request_shutdown(&shared, &listeners))?
@@ -440,6 +442,10 @@ impl<C: Send + Sync + 'static> UnixServer<C> {
             &factory,
             &control,
         );
+
+        // Whatever began the drain - a signal, a `stop`, idle exit - the next
+        // SIGTERM or SIGINT is a second request to stop, and terminates.
+        signals.draining();
 
         // Accepting has stopped everywhere, whatever stopped it. Give the
         // path up: first the socket file, so nobody new connects into a
@@ -560,7 +566,11 @@ where
     };
 
     // Whatever ended this, the other listeners are still parked in `accept`.
-    request_shutdown(shared, listeners);
+    // Knocked on even if whoever raised the flag already did - a second
+    // chance for a wake that failed - which is safe here, and only here:
+    // the path has not been released, so every address is still ours.
+    flag_shutdown(shared);
+    wake_listeners(extra);
     for handle in accepting {
         let _ = handle.join();
     }

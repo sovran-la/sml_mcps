@@ -145,22 +145,35 @@ impl Drop for ActiveGuard {
 ///
 /// The flag goes up before the knocking, so a connection a `wake` produces is
 /// refused by the accept loop rather than served.
+///
+/// Only the request that raises the flag knocks. By the time a later one
+/// arrives - a second `stop`, a signal after a `stop` - the accept loops have
+/// been woken already, and the daemon may have released its socket path to a
+/// successor: a knock then would land on the successor's socket.
 pub(crate) fn request_shutdown(shared: &Shared, listeners: &[Arc<dyn Listener>]) {
-    {
-        let (lock, cv) = &**shared;
-        if let Ok(mut state) = lock.lock() {
-            state.shutdown = true;
-            cv.notify_all();
-        }
+    if flag_shutdown(shared) {
+        wake_listeners(listeners);
     }
+}
 
-    wake_listeners(listeners);
+/// Raise the shutdown flag, and say whether this call was the one that
+/// raised it. A poisoned lock answers `true`: nobody can tell whether the flag
+/// is up, and the caller had better knock, so nothing is left parked.
+pub(crate) fn flag_shutdown(shared: &Shared) -> bool {
+    let (lock, cv) = &**shared;
+    let Ok(mut state) = lock.lock() else {
+        return true;
+    };
+    let first = !state.shutdown;
+    state.shutdown = true;
+    cv.notify_all();
+    first
 }
 
 /// Unpark every listener's `accept`, with the state lock released: a `wake`
 /// is a connection the accept loop has to take that lock to refuse. One
 /// listener that cannot be woken does not stop the others.
-fn wake_listeners(listeners: &[Arc<dyn Listener>]) {
+pub(crate) fn wake_listeners(listeners: &[Arc<dyn Listener>]) {
     for listener in listeners {
         let _ = listener.wake();
     }
@@ -248,7 +261,8 @@ pub(crate) fn wait_released(shared: &Shared) {
 ///
 /// No deadline, by design: a drain lets each connection finish what it is
 /// doing, and [`ActiveGuard`] is what tells us it has. A daemon that must go
-/// sooner is sent a second SIGTERM, which terminates it.
+/// sooner is sent SIGTERM, which terminates it once a drain is under way (see
+/// [`SignalGuard::draining`](crate::transport::signals::SignalGuard::draining)).
 pub(crate) fn wait_for_connections(shared: &Shared) {
     let (lock, cv) = &**shared;
     let Ok(mut state) = lock.lock() else {

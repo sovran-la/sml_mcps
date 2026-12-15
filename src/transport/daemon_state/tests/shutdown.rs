@@ -25,6 +25,48 @@ fn test_request_shutdown_flags_the_daemon_and_knocks_on_every_listener() {
     );
 }
 #[test]
+fn test_only_the_request_that_raises_the_flag_knocks() {
+    // A later request - a second `stop`, or a signal after one - finds the
+    // accept loops already woken and the socket path perhaps already a
+    // successor's. Knocking again would land on the successor.
+    let shared = conn_state();
+    let woken = Arc::new(AtomicUsize::new(0));
+    let listeners: Listeners = vec![Arc::new(RecordingListener {
+        woken: woken.clone(),
+    })];
+
+    request_shutdown(&shared, &listeners);
+    request_shutdown(&shared, &listeners);
+    request_shutdown(&shared, &listeners);
+
+    assert_eq!(woken.load(Ordering::SeqCst), 1);
+    assert!(shared.0.lock().unwrap().shutdown);
+}
+
+#[test]
+fn test_a_flag_someone_else_raised_is_not_knocked_on_again() {
+    // The idle watcher raises the flag and knocks by itself.
+    let shared = conn_state();
+    shared.0.lock().unwrap().shutdown = true;
+    let woken = Arc::new(AtomicUsize::new(0));
+    let listeners: Listeners = vec![Arc::new(RecordingListener {
+        woken: woken.clone(),
+    })];
+
+    request_shutdown(&shared, &listeners);
+
+    assert_eq!(woken.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn test_raising_the_flag_says_whether_it_was_already_up() {
+    let shared = conn_state();
+    assert!(flag_shutdown(&shared), "this call raised it");
+    assert!(!flag_shutdown(&shared), "this one found it up");
+    assert!(shared.0.lock().unwrap().shutdown);
+}
+
+#[test]
 fn test_a_listener_that_will_not_wake_does_not_stop_the_others() {
     /// The failure a real listener has when its socket is already gone.
     struct Deaf;

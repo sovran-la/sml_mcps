@@ -153,3 +153,66 @@ fn a_second_signal_ends_a_stuck_shutdown(first: libc::c_int, second: libc::c_int
     thread::sleep(Duration::from_millis(200));
     std::process::exit(0);
 }
+
+#[test]
+fn test_a_drain_begun_without_a_signal_makes_the_next_one_terminate() {
+    alone(
+        module_path!(),
+        "test_a_drain_begun_without_a_signal_makes_the_next_one_terminate",
+        a_drain_begun_without_a_signal_makes_the_next_one_terminate,
+    );
+}
+
+fn a_drain_begun_without_a_signal_makes_the_next_one_terminate() {
+    // A daemon told to stop by `stop`, or idling out, is already draining:
+    // a SIGTERM then is the second request to stop, and terminates, just as
+    // a second signal does after a first.
+    unsafe {
+        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+    }
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let flag = fired.clone();
+    let guard = install_signal_handlers(move || flag.store(true, Ordering::SeqCst)).unwrap();
+    assert_eq!(disposition(libc::SIGTERM), ours());
+
+    guard.draining();
+    assert!(
+        wait_until(|| disposition(libc::SIGTERM) == libc::SIG_DFL),
+        "the next SIGTERM must terminate"
+    );
+    assert_eq!(disposition(libc::SIGINT), libc::SIG_DFL, "and SIGINT");
+    assert!(
+        !fired.load(Ordering::SeqCst),
+        "the drain is already under way: the callback is not run"
+    );
+
+    drop(guard);
+    assert_eq!(disposition(libc::SIGTERM), libc::SIG_IGN, "what was there");
+    assert_eq!(disposition(libc::SIGINT), libc::SIG_IGN);
+}
+
+#[test]
+fn test_a_drain_after_a_signal_changes_nothing() {
+    alone(
+        module_path!(),
+        "test_a_drain_after_a_signal_changes_nothing",
+        a_drain_after_a_signal_changes_nothing,
+    );
+}
+
+fn a_drain_after_a_signal_changes_nothing() {
+    // The signal began the drain; the daemon then reports the drain as it
+    // does whatever began it. Nobody reads that, and nothing may hang on it.
+    let fired = Arc::new(AtomicBool::new(false));
+    let flag = fired.clone();
+    let guard = install_signal_handlers(move || flag.store(true, Ordering::SeqCst)).unwrap();
+
+    assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+    assert!(wait_until(|| fired.load(Ordering::SeqCst)));
+    guard.draining();
+    assert_eq!(disposition(libc::SIGTERM), libc::SIG_DFL);
+
+    drop(guard);
+}

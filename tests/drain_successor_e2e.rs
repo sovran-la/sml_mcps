@@ -5,6 +5,9 @@
 //! - a daemon that also listens on a TCP port gives the port back when it
 //!   releases its socket path, so a successor listening on the same port
 //!   starts while the old daemon is still finishing a call.
+//! - once `stop` has started a drain, one SIGTERM terminates the old daemon:
+//!   it is the second request to stop. The call it cuts off gets an error,
+//!   and the successor already serving is left alone.
 //!
 //! Ordering comes from the protocol, never from sleeps: a call is known to be
 //! running when its log line arrives, and the path is known to be released
@@ -111,4 +114,38 @@ fn a_successor_listens_on_the_same_tcp_port_while_the_old_daemon_finishes_a_call
     );
     wait_for_exit(old);
     assert!(alive(new));
+}
+
+#[test]
+fn after_stop_one_sigterm_terminates_and_leaves_the_successor_alone() {
+    let mut scene = Scene::new();
+    let mut shim = Shim::connected(&EXAMPLE, &scene);
+    shim.text(2, "whoami");
+    let old = scene.daemon_pid();
+
+    let never = scene.dir.join("never");
+    shim.call(3, "wait_for", json!({ "path": never.to_str().unwrap() }));
+    shim.entered();
+    assert_eq!(
+        stop_daemon(scene.socket()).unwrap(),
+        StopOutcome::Stopped { pid: old as u32 }
+    );
+
+    // A successor on the path, as an install would leave it.
+    scene.launch_daemon(&EXAMPLE);
+    let new = scene.daemon_pid();
+    assert_ne!(new, old);
+
+    // The call is wedged; the operator stops the old daemon by hand. Once.
+    signal(old, libc::SIGTERM);
+    wait_for_exit(old);
+
+    let lost = shim.response(3);
+    assert_eq!(lost["error"]["code"], -32603, "{lost}");
+    assert_eq!(lost["error"]["data"]["reason"], "connection_lost", "{lost}");
+
+    // The successor was not disturbed, and the session moves to it.
+    assert!(alive(new));
+    assert_eq!(scene.daemon_pid(), new);
+    assert_eq!(pid_in(&shim.text(4, "whoami")), new);
 }

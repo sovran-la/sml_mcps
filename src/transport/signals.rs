@@ -31,6 +31,23 @@ const SIGNALLED: u8 = b'x';
 /// else holds the pipe.
 const QUIT: u8 = b'q';
 
+/// The byte [`SignalGuard::draining`] writes: the daemon has started to drain
+/// for some other reason, so the next signal is a second request to stop.
+/// Stop watching and put the defaults back, as a signal would, but run
+/// nothing - the drain is already under way.
+const DRAINING: u8 = b'd';
+
+/// What woke the watcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Woken {
+    /// SIGTERM or SIGINT: run the callback.
+    Signalled,
+    /// A drain began some other way: the next signal terminates.
+    Draining,
+    /// Anything else - [`QUIT`], EOF, a failed read: stop watching.
+    Quit,
+}
+
 /// Signal handler: writes a byte to the self-pipe so the signal watcher
 /// thread can trigger a clean shutdown. Only uses async-signal-safe ops.
 extern "C" fn shutdown_signal_handler(_sig: libc::c_int) {
@@ -96,19 +113,23 @@ fn set_fd_flag(fd: i32, get: libc::c_int, set: libc::c_int, flag: libc::c_int) -
     Ok(())
 }
 
-/// Block until the pipe says something, and say whether it was a signal.
+/// Block until the pipe says something, and say what.
 ///
-/// `false` for [`QUIT`], for EOF, and for a read that failed outright: none
-/// of those is a request to shut down. An interrupted read is retried - it is
-/// not an answer at all.
-fn wait_for_signal(read_fd: i32) -> bool {
+/// [`Woken::Quit`] for [`QUIT`], for EOF, for a byte nobody sends, and for a
+/// read that failed outright: none of those is a request to shut down. An
+/// interrupted read is retried - it is not an answer at all.
+fn wait_for_signal(read_fd: i32) -> Woken {
     let mut byte = 0u8;
     loop {
         let n = unsafe { libc::read(read_fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
         if n == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
             continue;
         }
-        return n == 1 && byte == SIGNALLED;
+        return match (n, byte) {
+            (1, SIGNALLED) => Woken::Signalled,
+            (1, DRAINING) => Woken::Draining,
+            _ => Woken::Quit,
+        };
     }
 }
 
@@ -119,7 +140,8 @@ fn wait_for_signal(read_fd: i32) -> bool {
 /// constraints on it - the handler itself has already done the only
 /// async-signal-safe thing that happens here. Before it runs, SIGTERM and
 /// SIGINT go back to `SIG_DFL`, so a second signal ends a process whose
-/// shutdown is stuck.
+/// shutdown is stuck. [`SignalGuard::draining`] does the same without a
+/// signal, for a shutdown that began some other way.
 ///
 /// On drop the returned guard tells the watcher to stop, joins it, puts the
 /// previous handlers back, and closes the pipe.
@@ -152,8 +174,8 @@ where
     // SIGPIPE in a process that may not be ignoring it.
     let watcher = thread::Builder::new()
         .name("signal-watcher".into())
-        .spawn(move || {
-            if wait_for_signal(sig_read) {
+        .spawn(move || match wait_for_signal(sig_read) {
+            Woken::Signalled => {
                 // From here on nothing reads the pipe, so a second signal
                 // would be swallowed - and a daemon stuck on its way out
                 // (a listener whose `wake` never returns) could then only be
@@ -162,6 +184,10 @@ where
                 restore_default_dispositions();
                 on_signal();
             }
+            // Already stopping, so the next signal is the second request to
+            // stop, and terminates - whatever made the first one.
+            Woken::Draining => restore_default_dispositions(),
+            Woken::Quit => {}
         });
 
     let watcher = match watcher {
@@ -243,6 +269,20 @@ pub(crate) struct SignalGuard {
     prev_term: libc::sighandler_t,
     prev_int: libc::sighandler_t,
     watcher: Option<thread::JoinHandle<()>>,
+}
+
+impl SignalGuard {
+    /// The daemon has started to drain for a reason of its own - a `stop`
+    /// request, idle exit - rather than a signal: from now on, SIGTERM and
+    /// SIGINT terminate, as a second signal does after a first.
+    ///
+    /// Done by the watcher, never here: [`Drop`] joins the watcher before it
+    /// restores the previous handlers, so the defaults this puts in place can
+    /// never land after - and undo - that restoration. After a signal has
+    /// already been handled, nothing reads the byte, and nothing needs to.
+    pub(crate) fn draining(&self) {
+        send(self.write_fd, DRAINING);
+    }
 }
 
 impl Drop for SignalGuard {
