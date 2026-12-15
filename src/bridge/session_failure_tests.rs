@@ -20,6 +20,8 @@ fn a_daemon_that_keeps_dying_ends_the_session_with_errors_not_a_hang() {
         .expect_err("over the budget is an error")
         .to_string();
     assert!(error.contains("kept going away"), "{error}");
+    // Counted as attempts: a window may also hold attempts that failed.
+    assert!(error.contains("reconnect attempts within"), "{error}");
     assert!(h.dialing.try_recv().is_err(), "and no third dial");
     assert!(
         matches!(h.client.read(), Err(McpError::TransportClosed)),

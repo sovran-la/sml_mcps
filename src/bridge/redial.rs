@@ -82,8 +82,9 @@ impl Reconnector {
         }
     }
 
-    /// Why the window has no room left: the last attempt failed, or every
-    /// one worked and the daemon went away again each time.
+    /// Why the window has no room left: an attempt in this call failed, or
+    /// the window was already spent - by earlier attempts, which may have
+    /// failed too - when the daemon went away again.
     fn out_of_attempts(&self, failed: Option<McpError>) -> McpError {
         let (attempts, window) = (self.attempts.len(), self.policy.window);
         McpError::Internal(match failed {
@@ -92,7 +93,8 @@ impl Reconnector {
                  the last failed: {e}"
             ),
             None => format!(
-                "the daemon kept going away ({attempts} reconnects within {window:?} already)"
+                "the daemon kept going away ({attempts} reconnect attempts within \
+                 {window:?} already)"
             ),
         })
     }
